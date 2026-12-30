@@ -340,7 +340,10 @@ describe("allowlist CSV parsing, countdown, and hash routing", () => {
   });
 
   it("parses and formats launchpad hash routes", () => {
-    expect(parseLaunchpadHash("")).toEqual({ stage: "studio" });
+    expect(parseLaunchpadHash("")).toEqual({ stage: "drops" });
+    expect(parseLaunchpadHash("#")).toEqual({ stage: "drops" });
+    expect(parseLaunchpadHash("#/")).toEqual({ stage: "drops" });
+    expect(parseLaunchpadHash("#/studio")).toEqual({ stage: "studio" });
     expect(parseLaunchpadHash("#/generate")).toEqual({ stage: "generate" });
     expect(parseLaunchpadHash("#/launch")).toEqual({ stage: "launch" });
     expect(parseLaunchpadHash("#/drops")).toEqual({ stage: "drops" });
@@ -353,6 +356,7 @@ describe("allowlist CSV parsing, countdown, and hash routing", () => {
       collectionId: COL_ID,
     });
     expect(parseLaunchpadHash("#/drops/not-a-hash")).toEqual({ stage: "drops" });
+    expect(parseLaunchpadHash("#/unknown")).toEqual({ stage: "drops" });
     expect(formatLaunchpadHash({ stage: "drops", collectionId: COL_ID })).toBe(
       `#/drops/${COL_ID}`,
     );

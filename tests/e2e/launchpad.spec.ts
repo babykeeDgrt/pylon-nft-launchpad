@@ -154,8 +154,11 @@ test.describe("Pylon NFT Launchpad E2E (native parano1d-media + real WASM ZK pro
 
     await page.goto(appServer.baseUrl, { waitUntil: "networkidle" });
 
-    // Confirm server health pill resolves via Hono proxy with booleans + mediaOrigin only.
-    await expect(page.getByText("All services ready")).toBeVisible();
+    // Default landing is Drops; diagnostics panels are gone.
+    await expect(page.getByText("Server Health")).toHaveCount(0);
+    await expect(page.getByText("Probe WASM Prover")).toHaveCount(0);
+    await page.locator("header").getByRole("link", { name: /\+ Create/ }).click();
+    await expect(page.locator("#tab-studio")).toHaveAttribute("aria-selected", "true");
 
     // --- STAGE 1: STUDIO ---
     const canvas = page.getByTestId("studio-canvas");
@@ -204,6 +207,7 @@ test.describe("Pylon NFT Launchpad E2E (native parano1d-media + real WASM ZK pro
 
     // Export Studio .zip, clear project, re-import .zip, verify restoration.
     const studioZipDownloadPromise = page.waitForEvent("download");
+    await page.getByTestId("studio-project-menu-btn").click();
     await page.getByTestId("studio-export-zip").click();
     const studioZipDownload = await studioZipDownloadPromise;
     const studioZipPath = await studioZipDownload.path();
@@ -213,6 +217,7 @@ test.describe("Pylon NFT Launchpad E2E (native parano1d-media + real WASM ZK pro
 
     await page.screenshot({ path: path.join(SCREENSHOT_DIR, "studio.png"), fullPage: true });
 
+    await page.getByTestId("studio-project-menu-btn").click();
     await page.getByTestId("studio-clear-project").click();
     await expect(page.locator('[data-category-name="Aura"]')).toHaveCount(0);
 

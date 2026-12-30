@@ -228,8 +228,11 @@ describe("drops frontend helpers", () => {
 
   it("round-trips Launchpad hash routing", () => {
     const id = "dd".repeat(32);
-    expect(parseLaunchpadHash("")).toEqual({ stage: "studio" });
+    expect(parseLaunchpadHash("")).toEqual({ stage: "drops" });
     expect(parseLaunchpadHash("#/drops")).toEqual({ stage: "drops" });
+    expect(parseLaunchpadHash("#")).toEqual({ stage: "drops" });
+    expect(parseLaunchpadHash("#/")).toEqual({ stage: "drops" });
+    expect(parseLaunchpadHash("#/studio")).toEqual({ stage: "studio" });
     expect(parseLaunchpadHash(`#/drops/${id.toUpperCase()}`)).toEqual({
       stage: "drops",
       collectionId: id,

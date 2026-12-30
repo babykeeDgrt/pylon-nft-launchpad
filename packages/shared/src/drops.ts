@@ -953,7 +953,10 @@ export function formatCountdown(targetMs: number, nowMs: number): string {
 
 export function parseLaunchpadHash(hash: string): LaunchpadRoute {
   const cleaned = hash.trim().replace(/^#\/?/, "").split("?")[0] ?? "";
-  if (!cleaned || cleaned === "studio") {
+  if (!cleaned || cleaned === "drops") {
+    return { stage: "drops" };
+  }
+  if (cleaned === "studio") {
     return { stage: "studio" };
   }
   if (cleaned === "generate") {
@@ -961,9 +964,6 @@ export function parseLaunchpadHash(hash: string): LaunchpadRoute {
   }
   if (cleaned === "launch") {
     return { stage: "launch" };
-  }
-  if (cleaned === "drops") {
-    return { stage: "drops" };
   }
   if (cleaned.startsWith("drops/")) {
     const id = cleaned
@@ -976,7 +976,7 @@ export function parseLaunchpadHash(hash: string): LaunchpadRoute {
     }
     return { stage: "drops" };
   }
-  return { stage: "studio" };
+  return { stage: "drops" };
 }
 
 export function formatLaunchpadHash(route: LaunchpadRoute): string {

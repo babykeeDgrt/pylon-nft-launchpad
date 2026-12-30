@@ -2,9 +2,7 @@
   import { onMount } from "svelte";
   import {
     MAX_IMAGE_BYTES,
-    MAX_PNG_DIMENSION_COLLECTION,
     MAX_PNG_DIMENSION_NFT,
-    MAX_PNG_IMPORT_DIMENSION,
     validatePngImportBytes,
     type StudioMode,
     type StudioProject,
@@ -85,6 +83,8 @@
   let canvasEl: HTMLCanvasElement | null = $state(null);
   let importPngInput: HTMLInputElement | null = $state(null);
   let importZipInput: HTMLInputElement | null = $state(null);
+  let projectMenuEl: HTMLDivElement | null = $state(null);
+  let projectMenuOpen = $state(false);
 
   // Raw non-reactive backing stores keep painting at 60fps with zero Svelte proxy churn.
   const bufferMap = new Map<string, RgbaBuffer>();
@@ -1059,7 +1059,20 @@
     setStatus("Cleared project to empty default categories.", "neutral");
   }
 
+  function handleDocumentPointerDown(event: PointerEvent): void {
+    if (!projectMenuOpen) return;
+    const target = event.target as Node | null;
+    if (target && projectMenuEl && !projectMenuEl.contains(target)) {
+      projectMenuOpen = false;
+    }
+  }
+
   function handleKeydown(event: KeyboardEvent): void {
+    if (event.key === "Escape" && projectMenuOpen) {
+      projectMenuOpen = false;
+      return;
+    }
+
     const target = event.target as HTMLElement | null;
     if (
       target &&
@@ -1090,14 +1103,16 @@
   onMount(() => {
     scheduleRender();
     window.addEventListener("keydown", handleKeydown);
+    window.addEventListener("pointerdown", handleDocumentPointerDown);
     return () => {
       window.removeEventListener("keydown", handleKeydown);
+      window.removeEventListener("pointerdown", handleDocumentPointerDown);
     };
   });
 </script>
 
 <div class="studio-root">
-  <!-- Studio Header / Mode + Project Bundle Bar -->
+  <!-- Compact Studio Topbar -->
   <div class="studio-topbar">
     <div class="mode-bar">
       <div class="segmented" role="group" aria-label="Canvas drawing mode">
@@ -1122,7 +1137,7 @@
       </div>
 
       <label class="inline-select">
-        <span class="visually-hidden">Canvas resolution</span>
+        <span class="sr-only">Canvas resolution</span>
         <select
           class="select-input mono"
           value={project.config.canvasWidth}
@@ -1136,7 +1151,7 @@
       </label>
 
       <label class="inline-name">
-        <span class="visually-hidden">Collection name</span>
+        <span class="sr-only">Collection name</span>
         <input
           type="text"
           class="text-input"
@@ -1148,350 +1163,112 @@
     </div>
 
     <div class="bundle-actions">
-      <input
-        bind:this={importPngInput}
-        type="file"
-        accept="image/png"
-        multiple
-        class="visually-hidden"
-        id="studio-import-png-input"
-        data-testid="studio-import-png"
-        onchange={(e) => void handleImportPngFiles(e)}
-      />
-      <button
-        type="button"
-        class="btn btn-ghost btn-sm"
-        onclick={() => importPngInput?.click()}
-      >
-        Import PNG
-      </button>
-
-      <button
-        type="button"
-        class="btn btn-ghost btn-sm"
-        data-testid="studio-export-zip"
-        onclick={() => void handleExportZip()}
-      >
-        Export .zip
-      </button>
+      <span class="layer-tally mono" aria-label="Layer and trait count">
+        {project.categories.length} {project.categories.length === 1 ? "layer" : "layers"} · {totalTraitCount} {totalTraitCount === 1 ? "trait" : "traits"}
+      </span>
 
       <input
         bind:this={importZipInput}
         type="file"
         accept=".zip,application/zip"
-        class="visually-hidden"
+        class="sr-only"
         id="studio-import-zip-input"
         data-testid="studio-import-zip"
-        onchange={(e) => void handleImportZip(e)}
+        onchange={(e) => {
+          projectMenuOpen = false;
+          void handleImportZip(e);
+        }}
       />
-      <button
-        type="button"
-        class="btn btn-ghost btn-sm"
-        onclick={() => importZipInput?.click()}
-      >
-        Import .zip
-      </button>
 
-      <button
-        type="button"
-        class="btn btn-danger-ghost btn-sm"
-        data-testid="studio-clear-project"
-        onclick={handleClearProject}
-      >
-        Clear Project
-      </button>
+      <div class="project-menu-wrap" bind:this={projectMenuEl}>
+        <button
+          type="button"
+          class={["btn-studio btn-studio-secondary btn-sm", { "is-open": projectMenuOpen }]}
+          aria-haspopup="menu"
+          aria-expanded={projectMenuOpen}
+          data-testid="studio-project-menu-btn"
+          onclick={() => (projectMenuOpen = !projectMenuOpen)}
+        >
+          <span>Project</span>
+          <span class="caret" aria-hidden="true">▾</span>
+        </button>
+
+        {#if projectMenuOpen}
+          <div
+            class="project-menu-popover"
+            role="menu"
+            aria-label="Project actions"
+            data-testid="studio-project-menu"
+          >
+            <button
+              type="button"
+              role="menuitem"
+              class="menu-item"
+              data-testid="studio-export-zip"
+              onclick={() => {
+                projectMenuOpen = false;
+                void handleExportZip();
+              }}
+            >
+              Export .zip
+            </button>
+            <button
+              type="button"
+              role="menuitem"
+              class="menu-item"
+              onclick={() => {
+                projectMenuOpen = false;
+                importZipInput?.click();
+              }}
+            >
+              Import .zip
+            </button>
+            <div class="menu-divider" role="separator"></div>
+            <button
+              type="button"
+              role="menuitem"
+              class="menu-item menu-item-danger"
+              data-testid="studio-clear-project"
+              onclick={() => {
+                projectMenuOpen = false;
+                handleClearProject();
+              }}
+            >
+              Clear Project
+            </button>
+          </div>
+        {/if}
+      </div>
     </div>
   </div>
 
-  <!-- Main 3-column workbench -->
+  <!-- Main 3-column workbench: Layers | Canvas | Tools -->
   <div class="studio-grid">
-    <!-- Left Toolbar -->
-    <aside class="studio-panel tools-panel" aria-label="Drawing tools">
-      <div class="section-label">Tools</div>
-      <div class="tool-grid" role="group" aria-label="Active tool">
-        <button
-          type="button"
-          class={["tool-btn", { active: activeTool === "brush" }]}
-          aria-pressed={activeTool === "brush"}
-          data-testid="studio-tool-brush"
-          onclick={() => (activeTool = "brush")}
-        >
-          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-            <path d="M13.5 3.5l3 3L8 15l-4 1 1-4 8.5-8.5z" stroke-linejoin="round" />
-          </svg>
-          <span>Brush</span>
-        </button>
-
-        <button
-          type="button"
-          class={["tool-btn", { active: activeTool === "eraser" }]}
-          aria-pressed={activeTool === "eraser"}
-          data-testid="studio-tool-eraser"
-          onclick={() => (activeTool = "eraser")}
-        >
-          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-            <path d="M11 3l6 6-7 7H5l-2-2 8-11z" stroke-linejoin="round" />
-            <path d="M6.5 9.5l4 4" />
-          </svg>
-          <span>Eraser</span>
-        </button>
-
-        <button
-          type="button"
-          class={["tool-btn", { active: activeTool === "fill" }]}
-          aria-pressed={activeTool === "fill"}
-          data-testid="studio-tool-fill"
-          onclick={() => (activeTool = "fill")}
-        >
-          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-            <path d="M4 10l6-6 6 6-6 6-6-6z" stroke-linejoin="round" />
-            <path d="M15.5 13.5c1 1.5 1.5 2.3 1.5 3a1.5 1.5 0 01-3 0c0-.7.5-1.5 1.5-3z" fill="currentColor" stroke="none" />
-          </svg>
-          <span>Fill</span>
-        </button>
-
-        <button
-          type="button"
-          class={["tool-btn", { active: activeTool === "eyedropper" }]}
-          aria-pressed={activeTool === "eyedropper"}
-          data-testid="studio-tool-eyedropper"
-          onclick={() => (activeTool = "eyedropper")}
-        >
-          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
-            <path d="M12.5 4.5l3 3M11 6l3 3-7 7H4v-3l7-7z" stroke-linecap="round" stroke-linejoin="round" />
-          </svg>
-          <span>Pick</span>
-        </button>
-      </div>
-
-      <div class="divider"></div>
-
-      <div class="section-label">Brush</div>
-      <div class="control-stack">
-        <label class="slider-row">
-          <span class="control-head">
-            <span>Size</span>
-            <span class="mono">{brush.size}px</span>
-          </span>
-          <input
-            type="range"
-            min="1"
-            max={maxBrushSize}
-            step="1"
-            bind:value={brush.size}
-            data-testid="studio-brush-size"
-          />
-        </label>
-
-        <label class="slider-row">
-          <span class="control-head">
-            <span>Opacity</span>
-            <span class="mono">{Math.round(brush.opacity * 100)}%</span>
-          </span>
-          <input
-            type="range"
-            min="0.05"
-            max="1"
-            step="0.05"
-            bind:value={brush.opacity}
-            data-testid="studio-brush-opacity"
-          />
-        </label>
-
-        <label class="slider-row">
-          <span class="control-head">
-            <span>Smoothing</span>
-            <span class="mono">{Math.round(brush.smoothing * 100)}%</span>
-          </span>
-          <input
-            type="range"
-            min="0"
-            max="0.9"
-            step="0.05"
-            disabled={project.config.mode === "pixel"}
-            bind:value={brush.smoothing}
-            data-testid="studio-brush-smoothing"
-          />
-        </label>
-      </div>
-
-      <div class="divider"></div>
-
-      <div class="section-label">Guides</div>
-      <div class="toggle-stack">
-        <button
-          type="button"
-          class={["toggle-chip", { on: brush.symmetry }]}
-          aria-pressed={brush.symmetry}
-          data-testid="studio-symmetry-toggle"
-          onclick={() => (brush.symmetry = !brush.symmetry)}
-        >
-          <span>Mirror Symmetry</span>
-          <span class="mono chip-state">{brush.symmetry ? "ON" : "OFF"}</span>
-        </button>
-
-        <button
-          type="button"
-          class={["toggle-chip", { on: onionSkinEnabled }]}
-          aria-pressed={onionSkinEnabled}
-          data-testid="studio-onion-skin-toggle"
-          onclick={() => (onionSkinEnabled = !onionSkinEnabled)}
-        >
-          <span>Onion Skin</span>
-          <span class="mono chip-state">{onionSkinEnabled ? "ON" : "OFF"}</span>
-        </button>
-
-        {#if onionSkinEnabled}
-          <label class="slider-row compact">
-            <span class="control-head">
-              <span>Guide Opacity</span>
-              <span class="mono">{Math.round(onionSkinOpacity * 100)}%</span>
-            </span>
-            <input
-              type="range"
-              min="0.05"
-              max="0.8"
-              step="0.05"
-              bind:value={onionSkinOpacity}
-            />
-          </label>
-        {/if}
-
-        {#if project.config.mode === "pixel"}
-          <button
-            type="button"
-            class={["toggle-chip", { on: showPixelGrid }]}
-            aria-pressed={showPixelGrid}
-            onclick={() => (showPixelGrid = !showPixelGrid)}
-          >
-            <span>Pixel Grid</span>
-            <span class="mono chip-state">{showPixelGrid ? "ON" : "OFF"}</span>
-          </button>
-        {/if}
-      </div>
-
-      <div class="divider"></div>
-
-      <div class="section-label">Color</div>
-      <div class="color-row">
-        <input
-          type="color"
-          class="color-picker"
-          bind:value={brush.color}
-          aria-label="Brush color"
-          data-testid="studio-color-input"
-        />
-        <span class="color-hex mono">{brush.color.toUpperCase()}</span>
-      </div>
-      <div class="swatch-grid" role="group" aria-label="Color palette">
-        {#each DEFAULT_PALETTE as swatch (swatch)}
-          <button
-            type="button"
-            class={["swatch", { selected: brush.color.toLowerCase() === swatch.toLowerCase() }]}
-            style:background-color={swatch}
-            aria-label={`Select color ${swatch}`}
-            onclick={() => (brush.color = swatch)}
-          ></button>
-        {/each}
-      </div>
-    </aside>
-
-    <!-- Center Canvas Stage -->
-    <section class="canvas-stage" aria-label="Trait drawing canvas">
-      <div class="canvas-meta">
-        <div class="canvas-badge-group">
-          <span class="pill mono">{project.config.canvasWidth} × {project.config.canvasHeight}</span>
-          <span class="pill">
-            {activeCategory ? activeCategory.name : "No category"}
-            {#if activeVariant}
-              <span class="sep-dot" aria-hidden="true">/</span>
-              <span class="active-trait-label">{activeVariant.name}</span>
-            {/if}
-          </span>
-        </div>
-
-        <div class="history-bar">
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm"
-            data-testid="studio-undo"
-            disabled={!activeHistoryStats.canUndo}
-            onclick={handleUndo}
-            title="Undo (Ctrl/Cmd+Z)"
-          >
-            Undo <span class="mono count-chip">{activeHistoryStats.undoDepth}</span>
-          </button>
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm"
-            data-testid="studio-redo"
-            disabled={!activeHistoryStats.canRedo}
-            onclick={handleRedo}
-            title="Redo (Ctrl/Cmd+Shift+Z)"
-          >
-            Redo <span class="mono count-chip">{activeHistoryStats.redoDepth}</span>
-          </button>
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm"
-            data-testid="studio-clear-canvas"
-            disabled={!activeVariant}
-            onclick={handleClearCanvas}
-          >
-            Clear
-          </button>
-        </div>
-      </div>
-
-      <div class="canvas-viewport">
-        <div
-          class="canvas-frame"
-          style:--grid-size={project.config.canvasWidth}
-        >
-          <canvas
-            bind:this={canvasEl}
-            class={["studio-canvas", { pixelated: project.config.mode === "pixel" }]}
-            data-testid="studio-canvas"
-            width={project.config.canvasWidth}
-            height={project.config.canvasHeight}
-            onpointerdown={handlePointerDown}
-            onpointermove={handlePointerMove}
-            onpointerup={handlePointerUp}
-            onpointercancel={handlePointerUp}
-          ></canvas>
-
-          {#if project.config.mode === "pixel" && showPixelGrid}
-            <div class="pixel-grid-overlay" aria-hidden="true"></div>
-          {/if}
-
-          {#if brush.symmetry}
-            <div class="symmetry-guide" aria-hidden="true"></div>
-          {/if}
-        </div>
-      </div>
-
-      <div
-        class={`status-bar tone-${statusTone}`}
-        role="status"
-        aria-live="polite"
-        data-testid="studio-status"
-      >
-        <span class="status-dot" aria-hidden="true"></span>
-        <span>{statusMessage}</span>
-        <span class="status-summary mono">
-          {project.categories.length} layers · {totalTraitCount} traits
-        </span>
-      </div>
-      <p class="media-limits-note mono">
-        Import max {MAX_PNG_IMPORT_DIMENSION.toLocaleString("en-US")}px / 4 MiB · NFT export max {MAX_PNG_DIMENSION_NFT.toLocaleString("en-US")}px · Collection cover auto-fits {MAX_PNG_DIMENSION_COLLECTION}px
-      </p>
-    </section>
-
-    <!-- Right Layer / Trait Stack -->
+    <!-- Left Layer / Trait Stack -->
     <aside class="studio-panel layers-panel" aria-label="Trait categories and layers">
       <div class="layers-head">
-        <div class="section-label">Layers</div>
-        <span class="layer-order-hint">Top → Bottom</span>
+        <div class="layers-title-group">
+          <div class="section-label">Layers</div>
+          <span class="layer-order-hint">Top → Bottom</span>
+        </div>
+
+        <input
+          bind:this={importPngInput}
+          type="file"
+          accept="image/png"
+          multiple
+          class="sr-only"
+          id="studio-import-png-input"
+          data-testid="studio-import-png"
+          onchange={(e) => void handleImportPngFiles(e)}
+        />
+        <button
+          type="button"
+          class="btn-studio btn-studio-sky btn-xs"
+          onclick={() => importPngInput?.click()}
+        >
+          Import PNG
+        </button>
       </div>
 
       <form class="add-cat-form" onsubmit={handleAddCategory}>
@@ -1505,7 +1282,7 @@
         />
         <button
           type="submit"
-          class="btn btn-primary btn-sm"
+          class="btn-studio btn-studio-primary btn-xs"
           data-testid="studio-add-category-btn"
         >
           Add
@@ -1561,12 +1338,12 @@
                   onclick={() => toggleCategoryVisibility(category.id)}
                 >
                   {#if isVisible}
-                    <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                    <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
                       <path d="M2 10s3-5 8-5 8 5 8 5-3 5-8 5-8-5-8-5z" />
                       <circle cx="10" cy="10" r="2.2" />
                     </svg>
                   {:else}
-                    <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                    <svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
                       <path d="M3 3l14 14M8.5 8.5a2.2 2.2 0 003 3M4.5 6.5C3 8 2 10 2 10s3 5 8 5c1.5 0 2.8-.4 4-.9M15.5 13.5C17 12 18 10 18 10s-3-5-8-5c-.8 0-1.5.1-2.2.3" stroke-linecap="round" />
                     </svg>
                   {/if}
@@ -1688,134 +1465,617 @@
         {/each}
       </div>
     </aside>
+
+    <!-- Center Canvas Stage -->
+    <section class="canvas-stage" aria-label="Trait drawing canvas">
+      <div class="canvas-meta">
+        <div class="canvas-badge-group">
+          <span class="studio-pill studio-pill-yellow mono">{project.config.canvasWidth} × {project.config.canvasHeight}</span>
+          <span class="studio-pill">
+            {activeCategory ? activeCategory.name : "No category"}
+            {#if activeVariant}
+              <span class="sep-dot" aria-hidden="true">/</span>
+              <span class="active-trait-label">{activeVariant.name}</span>
+            {/if}
+          </span>
+        </div>
+
+        <div class="history-bar">
+          <button
+            type="button"
+            class="btn-studio btn-studio-secondary btn-xs"
+            data-testid="studio-undo"
+            disabled={!activeHistoryStats.canUndo}
+            onclick={handleUndo}
+            title="Undo (Ctrl/Cmd+Z)"
+          >
+            Undo <span class="mono count-chip">{activeHistoryStats.undoDepth}</span>
+          </button>
+          <button
+            type="button"
+            class="btn-studio btn-studio-secondary btn-xs"
+            data-testid="studio-redo"
+            disabled={!activeHistoryStats.canRedo}
+            onclick={handleRedo}
+            title="Redo (Ctrl/Cmd+Shift+Z)"
+          >
+            Redo <span class="mono count-chip">{activeHistoryStats.redoDepth}</span>
+          </button>
+          <button
+            type="button"
+            class="btn-studio btn-studio-secondary btn-xs"
+            data-testid="studio-clear-canvas"
+            disabled={!activeVariant}
+            onclick={handleClearCanvas}
+          >
+            Clear
+          </button>
+        </div>
+      </div>
+
+      <div class="canvas-viewport">
+        <div
+          class="canvas-frame"
+          style:--grid-size={project.config.canvasWidth}
+        >
+          <canvas
+            bind:this={canvasEl}
+            class={["studio-canvas", { pixelated: project.config.mode === "pixel" }]}
+            data-testid="studio-canvas"
+            width={project.config.canvasWidth}
+            height={project.config.canvasHeight}
+            onpointerdown={handlePointerDown}
+            onpointermove={handlePointerMove}
+            onpointerup={handlePointerUp}
+            onpointercancel={handlePointerUp}
+          ></canvas>
+
+          {#if project.config.mode === "pixel" && showPixelGrid}
+            <div class="pixel-grid-overlay" aria-hidden="true"></div>
+          {/if}
+
+          {#if brush.symmetry}
+            <div class="symmetry-guide" aria-hidden="true"></div>
+          {/if}
+        </div>
+      </div>
+
+      <div
+        class={`status-bar tone-${statusTone}`}
+        role="status"
+        aria-live="polite"
+        data-testid="studio-status"
+      >
+        <span class="status-dot" aria-hidden="true"></span>
+        <span class="status-text">{statusMessage}</span>
+        <span class="status-summary mono">
+          {project.categories.length} {project.categories.length === 1 ? "layer" : "layers"} · {totalTraitCount} {totalTraitCount === 1 ? "trait" : "traits"}
+        </span>
+      </div>
+    </section>
+
+    <!-- Right Toolbar -->
+    <aside class="studio-panel tools-panel" aria-label="Drawing tools">
+      <div class="section-label">Tools</div>
+      <div class="tool-grid" role="group" aria-label="Active tool">
+        <button
+          type="button"
+          class={["tool-btn", { active: activeTool === "brush" }]}
+          aria-pressed={activeTool === "brush"}
+          data-testid="studio-tool-brush"
+          onclick={() => (activeTool = "brush")}
+        >
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="M13.5 3.5l3 3L8 15l-4 1 1-4 8.5-8.5z" stroke-linejoin="round" />
+          </svg>
+          <span>Brush</span>
+        </button>
+
+        <button
+          type="button"
+          class={["tool-btn", { active: activeTool === "eraser" }]}
+          aria-pressed={activeTool === "eraser"}
+          data-testid="studio-tool-eraser"
+          onclick={() => (activeTool = "eraser")}
+        >
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="M11 3l6 6-7 7H5l-2-2 8-11z" stroke-linejoin="round" />
+            <path d="M6.5 9.5l4 4" />
+          </svg>
+          <span>Eraser</span>
+        </button>
+
+        <button
+          type="button"
+          class={["tool-btn", { active: activeTool === "fill" }]}
+          aria-pressed={activeTool === "fill"}
+          data-testid="studio-tool-fill"
+          onclick={() => (activeTool = "fill")}
+        >
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="M4 10l6-6 6 6-6 6-6-6z" stroke-linejoin="round" />
+            <path d="M15.5 13.5c1 1.5 1.5 2.3 1.5 3a1.5 1.5 0 01-3 0c0-.7.5-1.5 1.5-3z" fill="currentColor" stroke="none" />
+          </svg>
+          <span>Fill</span>
+        </button>
+
+        <button
+          type="button"
+          class={["tool-btn", { active: activeTool === "eyedropper" }]}
+          aria-pressed={activeTool === "eyedropper"}
+          data-testid="studio-tool-eyedropper"
+          onclick={() => (activeTool = "eyedropper")}
+        >
+          <svg viewBox="0 0 20 20" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+            <path d="M12.5 4.5l3 3M11 6l3 3-7 7H4v-3l7-7z" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+          <span>Pick</span>
+        </button>
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="section-label">Brush</div>
+      <div class="control-stack">
+        <label class="slider-row">
+          <span class="control-head">
+            <span>Size</span>
+            <span class="mono">{brush.size}px</span>
+          </span>
+          <input
+            type="range"
+            min="1"
+            max={maxBrushSize}
+            step="1"
+            bind:value={brush.size}
+            data-testid="studio-brush-size"
+          />
+        </label>
+
+        <label class="slider-row">
+          <span class="control-head">
+            <span>Opacity</span>
+            <span class="mono">{Math.round(brush.opacity * 100)}%</span>
+          </span>
+          <input
+            type="range"
+            min="0.05"
+            max="1"
+            step="0.05"
+            bind:value={brush.opacity}
+            data-testid="studio-brush-opacity"
+          />
+        </label>
+
+        {#if project.config.mode === "freehand"}
+          <label class="slider-row">
+            <span class="control-head">
+              <span>Smoothing</span>
+              <span class="mono">{Math.round(brush.smoothing * 100)}%</span>
+            </span>
+            <input
+              type="range"
+              min="0"
+              max="0.9"
+              step="0.05"
+              bind:value={brush.smoothing}
+              data-testid="studio-brush-smoothing"
+            />
+          </label>
+        {/if}
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="section-label">Guides</div>
+      <div class="toggle-stack">
+        <button
+          type="button"
+          class={["toggle-chip", { on: brush.symmetry }]}
+          aria-pressed={brush.symmetry}
+          data-testid="studio-symmetry-toggle"
+          onclick={() => (brush.symmetry = !brush.symmetry)}
+        >
+          <span>Mirror Symmetry</span>
+          <span class="mono chip-state">{brush.symmetry ? "ON" : "OFF"}</span>
+        </button>
+
+        <button
+          type="button"
+          class={["toggle-chip", { on: onionSkinEnabled }]}
+          aria-pressed={onionSkinEnabled}
+          data-testid="studio-onion-skin-toggle"
+          onclick={() => (onionSkinEnabled = !onionSkinEnabled)}
+        >
+          <span>Onion Skin</span>
+          <span class="mono chip-state">{onionSkinEnabled ? "ON" : "OFF"}</span>
+        </button>
+
+        {#if onionSkinEnabled}
+          <label class="slider-row compact">
+            <span class="control-head">
+              <span>Guide Opacity</span>
+              <span class="mono">{Math.round(onionSkinOpacity * 100)}%</span>
+            </span>
+            <input
+              type="range"
+              min="0.05"
+              max="0.8"
+              step="0.05"
+              bind:value={onionSkinOpacity}
+            />
+          </label>
+        {/if}
+
+        {#if project.config.mode === "pixel"}
+          <button
+            type="button"
+            class={["toggle-chip", { on: showPixelGrid }]}
+            aria-pressed={showPixelGrid}
+            onclick={() => (showPixelGrid = !showPixelGrid)}
+          >
+            <span>Pixel Grid</span>
+            <span class="mono chip-state">{showPixelGrid ? "ON" : "OFF"}</span>
+          </button>
+        {/if}
+      </div>
+
+      <div class="divider"></div>
+
+      <div class="section-label">Color</div>
+      <div class="color-row">
+        <input
+          type="color"
+          class="color-picker"
+          bind:value={brush.color}
+          aria-label="Brush color"
+          data-testid="studio-color-input"
+        />
+        <span class="color-hex mono">{brush.color.toUpperCase()}</span>
+      </div>
+      <div class="swatch-grid" role="group" aria-label="Color palette">
+        {#each DEFAULT_PALETTE as swatch (swatch)}
+          <button
+            type="button"
+            class={["swatch", { selected: brush.color.toLowerCase() === swatch.toLowerCase() }]}
+            style:background-color={swatch}
+            aria-label={`Select color ${swatch}`}
+            onclick={() => (brush.color = swatch)}
+          ></button>
+        {/each}
+      </div>
+    </aside>
   </div>
 </div>
 
 <style>
   .studio-root {
+    --sp-bg: #fffdf7;
+    --sp-surface: #ffffff;
+    --sp-butter: #fff8e7;
+    --sp-ink: #18181b;
+    --sp-muted: #52525b;
+    --sp-coral: #ff5a5f;
+    --sp-coral-hover: #e6484d;
+    --sp-sky: #38bdf8;
+    --sp-sky-deep: #0284c7;
+    --sp-sky-soft: #e0f2fe;
+    --sp-yellow: #facc15;
+    --sp-yellow-soft: #fef9c3;
+    --sp-purple: #b026ff;
+    --sp-shadow: 3px 3px 0 #18181b;
+    --sp-shadow-sm: 2px 2px 0 #18181b;
+    --sp-radius: 12px;
+    --sp-radius-sm: 8px;
+    --sp-sans: var(--font-sans, "Fredoka", "Nunito", "Inter", ui-sans-serif, system-ui, sans-serif);
+    --sp-mono: var(--font-mono, "JetBrains Mono", ui-monospace, SFMono-Regular, monospace);
+
     display: flex;
     flex-direction: column;
-    gap: 0.9rem;
+    gap: 0.65rem;
+    color: var(--sp-ink);
+    font-family: var(--sp-sans);
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
   }
 
+  .studio-root *,
+  .studio-root *::before,
+  .studio-root *::after {
+    box-sizing: border-box;
+  }
+
+  .sr-only {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    margin: -1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    border: 0;
+  }
+
+  .mono {
+    font-family: var(--sp-mono);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* Buttons */
+  .btn-studio {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.35rem;
+    border: 2px solid var(--sp-ink);
+    border-radius: var(--sp-radius-sm);
+    font-family: var(--sp-sans);
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: var(--sp-shadow-sm);
+    transition: transform 90ms ease, box-shadow 90ms ease, background-color 120ms ease;
+    white-space: nowrap;
+  }
+
+  .btn-studio:hover:not(:disabled) {
+    transform: translate(-1px, -1px);
+    box-shadow: var(--sp-shadow);
+  }
+
+  .btn-studio:active:not(:disabled) {
+    transform: translate(1px, 1px);
+    box-shadow: 1px 1px 0 var(--sp-ink);
+  }
+
+  .btn-studio:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    box-shadow: none;
+  }
+
+  .btn-studio:focus-visible,
+  .seg-btn:focus-visible,
+  .tool-btn:focus-visible,
+  .toggle-chip:focus-visible,
+  .swatch:focus-visible,
+  .icon-btn:focus-visible,
+  .req-toggle:focus-visible,
+  .add-trait-btn:focus-visible,
+  .menu-item:focus-visible,
+  .select-input:focus-visible,
+  .text-input:focus-visible {
+    outline: 2px solid var(--sp-purple);
+    outline-offset: 2px;
+  }
+
+  .btn-sm {
+    min-height: 2rem;
+    padding: 0 0.72rem;
+    font-size: 0.82rem;
+  }
+
+  .btn-xs {
+    min-height: 1.85rem;
+    padding: 0 0.56rem;
+    font-size: 0.76rem;
+  }
+
+  .btn-studio-primary {
+    background: var(--sp-coral);
+    color: #ffffff;
+  }
+
+  .btn-studio-primary:hover:not(:disabled) {
+    background: var(--sp-coral-hover);
+  }
+
+  .btn-studio-secondary {
+    background: var(--sp-surface);
+    color: var(--sp-ink);
+  }
+
+  .btn-studio-secondary:hover:not(:disabled),
+  .btn-studio-secondary.is-open {
+    background: var(--sp-butter);
+  }
+
+  .btn-studio-sky {
+    background: var(--sp-sky);
+    color: var(--sp-ink);
+  }
+
+  .btn-studio-sky:hover:not(:disabled) {
+    background: #22b2f5;
+  }
+
+  /* Compact topbar */
   .studio-topbar {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.75rem;
+    gap: 0.6rem;
     flex-wrap: wrap;
-    padding: 0.7rem 0.85rem;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+    padding: 0.45rem 0.65rem;
+    background: var(--sp-surface);
+    border: 2px solid var(--sp-ink);
+    border-radius: var(--sp-radius);
+    box-shadow: var(--sp-shadow);
+    min-width: 0;
   }
 
   .mode-bar,
   .bundle-actions {
     display: flex;
     align-items: center;
-    gap: 0.5rem;
+    gap: 0.45rem;
     flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .layer-tally {
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: var(--sp-muted);
+    background: var(--sp-butter);
+    border: 1.5px solid var(--sp-ink);
+    border-radius: 999px;
+    padding: 0.16rem 0.55rem;
+    white-space: nowrap;
   }
 
   .segmented {
     display: inline-flex;
     padding: 2px;
-    border-radius: var(--radius-sm);
-    background: var(--surface-inset);
-    border: 1px solid var(--border);
+    border-radius: var(--sp-radius-sm);
+    background: var(--sp-butter);
+    border: 2px solid var(--sp-ink);
   }
 
   .seg-btn {
-    padding: 0.34rem 0.72rem;
+    padding: 0.24rem 0.68rem;
     border: 0;
-    border-radius: 4px;
+    border-radius: 5px;
     background: transparent;
-    color: var(--text-muted);
-    font-size: 0.82rem;
-    font-weight: 500;
+    color: var(--sp-muted);
+    font-family: var(--sp-sans);
+    font-size: 0.8rem;
+    font-weight: 700;
     cursor: pointer;
     transition: background-color 120ms ease, color 120ms ease;
   }
 
   .seg-btn:hover {
-    color: var(--text);
+    color: var(--sp-ink);
   }
 
   .seg-btn.active {
-    background: var(--accent);
-    color: var(--accent-ink);
-    font-weight: 600;
+    background: var(--sp-coral);
+    color: #ffffff;
   }
 
   .select-input,
   .text-input {
-    min-height: 2rem;
-    padding: 0 0.6rem;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-strong);
-    background: var(--surface-inset);
-    color: var(--text);
-    font-size: 0.82rem;
+    min-height: 1.95rem;
+    padding: 0 0.55rem;
+    border-radius: var(--sp-radius-sm);
+    border: 2px solid var(--sp-ink);
+    background: var(--sp-bg);
+    color: var(--sp-ink);
+    font-size: 0.8rem;
+    font-weight: 600;
+  }
+
+  .text-input::placeholder {
+    color: var(--sp-muted);
+    font-weight: 500;
   }
 
   .inline-name .text-input {
     width: 11.5rem;
+    max-width: 100%;
   }
 
-  .btn-sm {
-    min-height: 2rem;
-    padding: 0 0.68rem;
-    font-size: 0.8rem;
+  /* Project dropdown menu */
+  .project-menu-wrap {
+    position: relative;
   }
 
-  .btn-danger-ghost {
+  .caret {
+    font-size: 0.72rem;
+    line-height: 1;
+  }
+
+  .project-menu-popover {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    z-index: 40;
+    min-width: 158px;
+    padding: 0.32rem;
+    background: var(--sp-surface);
+    border: 2px solid var(--sp-ink);
+    border-radius: var(--sp-radius-sm);
+    box-shadow: var(--sp-shadow);
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+  }
+
+  .menu-item {
+    width: 100%;
+    text-align: left;
+    padding: 0.42rem 0.62rem;
+    border: 0;
+    border-radius: 5px;
     background: transparent;
-    border-color: var(--err-border);
-    color: #fca5a5;
+    color: var(--sp-ink);
+    font-family: var(--sp-sans);
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 100ms ease;
   }
 
-  .btn-danger-ghost:hover:not(:disabled) {
-    background: var(--err-dim);
-    border-color: var(--err);
-    color: #fecaca;
+  .menu-item:hover {
+    background: var(--sp-butter);
   }
 
+  .menu-item-danger {
+    color: #b91c1c;
+  }
+
+  .menu-item-danger:hover {
+    background: #fee2e2;
+  }
+
+  .menu-divider {
+    height: 1.5px;
+    background: #e4e4e7;
+    margin: 0.18rem 0.2rem;
+  }
+
+  /* 3-column workbench: Layers | Canvas | Tools */
   .studio-grid {
     display: grid;
-    grid-template-columns: 220px minmax(0, 1fr) 316px;
-    gap: 0.9rem;
+    grid-template-columns: 296px minmax(0, 1fr) 216px;
+    gap: 0.7rem;
     align-items: start;
+    min-width: 0;
   }
 
   .studio-panel {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 0.9rem;
+    background: var(--sp-surface);
+    border: 2px solid var(--sp-ink);
+    border-radius: var(--sp-radius);
+    box-shadow: var(--sp-shadow);
+    padding: 0.68rem;
     display: flex;
     flex-direction: column;
-    gap: 0.7rem;
+    gap: 0.55rem;
+    min-width: 0;
   }
 
   .section-label {
-    font-size: 0.7rem;
-    font-weight: 600;
+    font-size: 0.72rem;
+    font-weight: 800;
     text-transform: uppercase;
-    letter-spacing: 0.08em;
-    color: var(--text-subtle);
+    letter-spacing: 0.06em;
+    color: var(--sp-ink);
   }
 
   .divider {
-    height: 1px;
-    background: var(--border);
-    margin: 0.1rem 0;
+    height: 1.5px;
+    background: #e4e4e7;
+    margin: 0.08rem 0;
   }
 
+  /* Tools panel */
   .tool-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 0.4rem;
+    gap: 0.36rem;
   }
 
   .tool-btn {
@@ -1823,46 +2083,48 @@
     flex-direction: column;
     align-items: center;
     justify-content: center;
-    gap: 0.25rem;
-    padding: 0.55rem 0.35rem;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--surface-elevated);
-    color: var(--text-muted);
-    font-size: 0.78rem;
-    font-weight: 500;
+    gap: 0.18rem;
+    padding: 0.42rem 0.28rem;
+    border-radius: var(--sp-radius-sm);
+    border: 2px solid var(--sp-ink);
+    background: var(--sp-bg);
+    color: var(--sp-ink);
+    font-family: var(--sp-sans);
+    font-size: 0.76rem;
+    font-weight: 700;
     cursor: pointer;
-    transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+    transition: background-color 110ms ease, transform 90ms ease, box-shadow 90ms ease;
   }
 
   .tool-btn:hover {
-    color: var(--text);
-    border-color: var(--border-strong);
+    background: var(--sp-butter);
   }
 
   .tool-btn.active {
-    background: var(--accent-dim);
-    border-color: var(--accent);
-    color: var(--accent-strong);
+    background: var(--sp-sky);
+    color: var(--sp-ink);
+    box-shadow: var(--sp-shadow-sm);
+    transform: translate(-1px, -1px);
   }
 
   .control-stack,
   .toggle-stack {
     display: flex;
     flex-direction: column;
-    gap: 0.55rem;
+    gap: 0.42rem;
   }
 
   .slider-row {
     display: flex;
     flex-direction: column;
-    gap: 0.2rem;
-    font-size: 0.78rem;
-    color: var(--text-muted);
+    gap: 0.14rem;
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: var(--sp-muted);
   }
 
   .slider-row.compact {
-    margin-top: -0.15rem;
+    margin-top: -0.1rem;
   }
 
   .control-head {
@@ -1871,91 +2133,112 @@
     align-items: center;
   }
 
+  .control-head .mono {
+    color: var(--sp-ink);
+    font-weight: 700;
+    font-size: 0.72rem;
+  }
+
   .slider-row input[type="range"] {
     width: 100%;
     cursor: pointer;
+    accent-color: var(--sp-coral);
+    margin: 0;
   }
 
   .toggle-chip {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.5rem;
-    padding: 0.42rem 0.6rem;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--surface-elevated);
-    color: var(--text-muted);
-    font-size: 0.78rem;
-    font-weight: 500;
+    gap: 0.4rem;
+    padding: 0.34rem 0.52rem;
+    border-radius: var(--sp-radius-sm);
+    border: 2px solid var(--sp-ink);
+    background: var(--sp-bg);
+    color: var(--sp-ink);
+    font-family: var(--sp-sans);
+    font-size: 0.75rem;
+    font-weight: 700;
     cursor: pointer;
+    transition: background-color 110ms ease;
+  }
+
+  .toggle-chip:hover {
+    background: var(--sp-butter);
   }
 
   .toggle-chip.on {
-    border-color: var(--accent-border);
-    background: var(--accent-dim);
-    color: var(--text);
+    background: var(--sp-sky-soft);
   }
 
   .chip-state {
-    font-size: 0.7rem;
-    color: var(--text-subtle);
+    font-size: 0.66rem;
+    font-weight: 800;
+    padding: 0.08rem 0.36rem;
+    border-radius: 999px;
+    border: 1.5px solid var(--sp-ink);
+    background: var(--sp-surface);
+    color: var(--sp-muted);
   }
 
   .toggle-chip.on .chip-state {
-    color: var(--accent-strong);
+    background: var(--sp-yellow);
+    color: var(--sp-ink);
   }
 
   .color-row {
     display: flex;
     align-items: center;
-    gap: 0.55rem;
+    gap: 0.48rem;
   }
 
   .color-picker {
-    width: 2.2rem;
-    height: 2rem;
+    width: 2.15rem;
+    height: 1.85rem;
     padding: 0;
-    border: 1px solid var(--border-strong);
-    border-radius: var(--radius-sm);
+    border: 2px solid var(--sp-ink);
+    border-radius: 6px;
     background: transparent;
     cursor: pointer;
   }
 
   .color-hex {
-    font-size: 0.8rem;
-    color: var(--text-muted);
+    font-size: 0.76rem;
+    font-weight: 700;
+    color: var(--sp-ink);
   }
 
   .swatch-grid {
     display: grid;
     grid-template-columns: repeat(8, minmax(0, 1fr));
-    gap: 0.3rem;
+    gap: 0.25rem;
   }
 
   .swatch {
     width: 100%;
     aspect-ratio: 1 / 1;
     border-radius: 4px;
-    border: 1px solid rgba(255, 255, 255, 0.14);
+    border: 1.5px solid rgba(24, 24, 27, 0.45);
     padding: 0;
     cursor: pointer;
   }
 
   .swatch.selected {
-    outline: 2px solid var(--accent-strong);
+    border: 2px solid var(--sp-ink);
+    outline: 2px solid var(--sp-sky);
     outline-offset: 1px;
   }
 
   /* Center canvas stage */
   .canvas-stage {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
-    padding: 0.9rem;
+    background: var(--sp-butter);
+    border: 2px solid var(--sp-ink);
+    border-radius: var(--sp-radius);
+    box-shadow: var(--sp-shadow);
+    padding: 0.65rem;
     display: flex;
     flex-direction: column;
-    gap: 0.75rem;
+    gap: 0.52rem;
     min-width: 0;
   }
 
@@ -1963,7 +2246,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.5rem;
+    gap: 0.45rem;
     flex-wrap: wrap;
   }
 
@@ -1971,54 +2254,84 @@
   .history-bar {
     display: flex;
     align-items: center;
-    gap: 0.4rem;
+    gap: 0.35rem;
     flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .studio-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.18rem 0.55rem;
+    border-radius: 999px;
+    border: 1.5px solid var(--sp-ink);
+    background: var(--sp-surface);
+    color: var(--sp-ink);
+    font-size: 0.74rem;
+    font-weight: 700;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .studio-pill-yellow {
+    background: var(--sp-yellow);
+    color: var(--sp-ink);
   }
 
   .sep-dot {
-    color: var(--text-subtle);
+    color: var(--sp-muted);
   }
 
   .active-trait-label {
-    color: var(--text);
+    color: var(--sp-sky-deep);
+    font-weight: 700;
   }
 
   .count-chip {
-    font-size: 0.7rem;
-    color: var(--text-subtle);
+    font-size: 0.68rem;
+    padding: 0 0.28rem;
+    border-radius: 999px;
+    background: var(--sp-butter);
+    border: 1px solid var(--sp-ink);
+    color: var(--sp-ink);
   }
 
   .canvas-viewport {
     display: flex;
     align-items: center;
     justify-content: center;
-    padding: 0.75rem;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--border);
-    background: var(--surface-inset);
-    min-height: 360px;
+    padding: 0.6rem;
+    border-radius: var(--sp-radius-sm);
+    border: 2px solid var(--sp-ink);
+    background: var(--sp-bg);
+    background-image: radial-gradient(rgba(24, 24, 27, 0.08) 1px, transparent 1px);
+    background-size: 14px 14px;
+    min-height: 0;
   }
 
   .canvas-frame {
     position: relative;
-    width: min(100%, 512px);
+    width: min(100%, 440px, 52vh);
     aspect-ratio: 1 / 1;
-    border: 1px solid var(--border-strong);
-    border-radius: 4px;
+    border: 2px solid var(--sp-ink);
+    border-radius: 6px;
     overflow: hidden;
-    background-color: #161a22;
+    background-color: #ffffff;
     background-image:
-      linear-gradient(45deg, #1d222c 25%, transparent 25%),
-      linear-gradient(-45deg, #1d222c 25%, transparent 25%),
-      linear-gradient(45deg, transparent 75%, #1d222c 75%),
-      linear-gradient(-45deg, transparent 75%, #1d222c 75%);
+      linear-gradient(45deg, #f1ece2 25%, transparent 25%),
+      linear-gradient(-45deg, #f1ece2 25%, transparent 25%),
+      linear-gradient(45deg, transparent 75%, #f1ece2 75%),
+      linear-gradient(-45deg, transparent 75%, #f1ece2 75%);
     background-size: 16px 16px;
     background-position:
       0 0,
       0 8px,
       8px -8px,
       -8px 0;
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
+    box-shadow: var(--sp-shadow);
   }
 
   .studio-canvas {
@@ -2039,8 +2352,8 @@
     inset: 0;
     pointer-events: none;
     background-image:
-      linear-gradient(to right, rgba(255, 255, 255, 0.08) 1px, transparent 1px),
-      linear-gradient(to bottom, rgba(255, 255, 255, 0.08) 1px, transparent 1px);
+      linear-gradient(to right, rgba(24, 24, 27, 0.12) 1px, transparent 1px),
+      linear-gradient(to bottom, rgba(24, 24, 27, 0.12) 1px, transparent 1px);
     background-size:
       calc(100% / var(--grid-size)) 100%,
       100% calc(100% / var(--grid-size));
@@ -2052,49 +2365,86 @@
     bottom: 0;
     left: 50%;
     width: 1px;
-    border-left: 1px dashed rgba(245, 158, 11, 0.72);
+    border-left: 2px dashed rgba(255, 90, 95, 0.8);
     pointer-events: none;
   }
 
+  /* Inline status / error alert bar */
   .status-bar {
     display: flex;
     align-items: center;
-    gap: 0.5rem;
-    padding: 0.5rem 0.75rem;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--surface-inset);
-    font-size: 0.8rem;
-    color: var(--text-muted);
+    gap: 0.45rem;
+    padding: 0.36rem 0.62rem;
+    border-radius: var(--sp-radius-sm);
+    border: 2px solid var(--sp-ink);
+    background: var(--sp-surface);
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: var(--sp-ink);
     flex-wrap: wrap;
+    min-width: 0;
+  }
+
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--sp-muted);
+    border: 1px solid var(--sp-ink);
+    flex: none;
+  }
+
+  .status-text {
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   .status-bar.tone-ok {
-    border-color: var(--ok-border);
-    color: #86efac;
+    background: #dcfce7;
+    color: #14532d;
+  }
+
+  .status-bar.tone-ok .status-dot {
+    background: #16a34a;
   }
 
   .status-bar.tone-warn {
-    border-color: var(--warn-border);
-    color: var(--accent-strong);
+    background: var(--sp-yellow-soft);
+    color: #713f12;
+  }
+
+  .status-bar.tone-warn .status-dot {
+    background: #eab308;
   }
 
   .status-bar.tone-err {
-    border-color: var(--err-border);
-    color: #fca5a5;
+    background: #fee2e2;
+    color: #7f1d1d;
+    border-color: #991b1b;
+  }
+
+  .status-bar.tone-err .status-dot {
+    background: #dc2626;
   }
 
   .status-summary {
     margin-left: auto;
-    font-size: 0.75rem;
-    color: var(--text-subtle);
+    font-size: 0.72rem;
+    font-weight: 700;
+    color: var(--sp-muted);
+    white-space: nowrap;
   }
 
-  .media-limits-note {
-    margin: -0.35rem 0 0;
-    padding: 0 0.2rem;
-    font-size: 0.69rem;
-    color: var(--text-subtle);
+  .status-bar.tone-ok .status-summary {
+    color: #166534;
+  }
+
+  .status-bar.tone-warn .status-summary {
+    color: #854d0e;
+  }
+
+  .status-bar.tone-err .status-summary {
+    color: #991b1b;
   }
 
   /* Layers panel */
@@ -2102,16 +2452,27 @@
     display: flex;
     justify-content: space-between;
     align-items: center;
+    gap: 0.4rem;
+  }
+
+  .layers-title-group {
+    display: flex;
+    align-items: baseline;
+    gap: 0.4rem;
+    min-width: 0;
   }
 
   .layer-order-hint {
-    font-size: 0.7rem;
-    color: var(--text-subtle);
+    font-size: 0.68rem;
+    font-weight: 600;
+    color: var(--sp-muted);
+    white-space: nowrap;
   }
 
   .add-cat-form {
     display: flex;
-    gap: 0.4rem;
+    gap: 0.36rem;
+    min-width: 0;
   }
 
   .add-cat-form .text-input {
@@ -2122,34 +2483,35 @@
   .category-list {
     display: flex;
     flex-direction: column;
-    gap: 0.45rem;
-    max-height: 540px;
+    gap: 0.38rem;
+    max-height: min(460px, 56vh);
     overflow-y: auto;
     padding-right: 2px;
   }
 
   .category-card {
-    background: var(--surface-elevated);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-sm);
+    background: var(--sp-bg);
+    border: 2px solid var(--sp-ink);
+    border-radius: var(--sp-radius-sm);
     overflow: hidden;
   }
 
   .category-card.selected {
-    border-color: var(--accent-border);
+    background: var(--sp-butter);
+    box-shadow: var(--sp-shadow-sm);
   }
 
   .category-card.drag-over {
-    border-color: var(--accent);
-    box-shadow: inset 0 2px 0 var(--accent);
+    border-color: var(--sp-purple);
+    box-shadow: inset 0 3px 0 var(--sp-purple);
   }
 
   .category-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.25rem;
-    padding: 0.35rem 0.4rem;
+    gap: 0.2rem;
+    padding: 0.28rem 0.34rem;
   }
 
   .category-select-btn {
@@ -2157,20 +2519,21 @@
     min-width: 0;
     display: flex;
     align-items: center;
-    gap: 0.4rem;
+    gap: 0.32rem;
     border: 0;
     background: transparent;
-    padding: 0.2rem 0.25rem;
+    padding: 0.16rem 0.2rem;
     text-align: left;
     cursor: pointer;
-    color: var(--text);
-    font-size: 0.84rem;
-    font-weight: 500;
+    color: var(--sp-ink);
+    font-family: var(--sp-sans);
+    font-size: 0.82rem;
+    font-weight: 700;
   }
 
   .drag-grip {
-    color: var(--text-subtle);
-    font-size: 0.75rem;
+    color: var(--sp-muted);
+    font-size: 0.72rem;
     letter-spacing: -0.1em;
     cursor: grab;
     flex: none;
@@ -2183,16 +2546,17 @@
   }
 
   .cat-count {
-    font-size: 0.7rem;
-    color: var(--text-subtle);
+    font-size: 0.68rem;
+    font-weight: 700;
+    color: var(--sp-muted);
     margin-left: auto;
-    padding-right: 0.25rem;
+    padding-right: 0.18rem;
   }
 
   .cat-actions {
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 1px;
     flex: none;
   }
 
@@ -2200,93 +2564,88 @@
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    min-width: 2.15rem;
-    height: 1.35rem;
-    padding: 0 0.32rem;
+    min-width: 2.05rem;
+    height: 1.28rem;
+    padding: 0 0.28rem;
     margin-right: 2px;
-    border-radius: var(--radius-pill);
-    border: 1px solid var(--border-strong);
-    background: var(--surface-inset);
-    color: var(--text-subtle);
-    font-size: 0.64rem;
-    font-weight: 600;
+    border-radius: 999px;
+    border: 1.5px solid var(--sp-ink);
+    background: var(--sp-surface);
+    color: var(--sp-muted);
+    font-size: 0.62rem;
+    font-weight: 800;
     line-height: 1;
     cursor: pointer;
-    transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+    transition: background-color 110ms ease, color 110ms ease;
   }
 
   .req-toggle:hover {
-    color: var(--text);
-    border-color: #465469;
+    background: var(--sp-butter);
+    color: var(--sp-ink);
   }
 
   .req-toggle.required {
-    background: var(--accent-dim);
-    border-color: var(--accent-border);
-    color: var(--accent-strong);
-  }
-
-  .req-toggle.required:hover {
-    border-color: var(--accent);
+    background: var(--sp-yellow);
+    color: var(--sp-ink);
   }
 
   .icon-btn {
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    width: 1.35rem;
-    height: 1.35rem;
+    width: 1.28rem;
+    height: 1.28rem;
     border: 0;
     border-radius: 4px;
     background: transparent;
-    color: var(--text-muted);
+    color: var(--sp-muted);
     font-size: 0.78rem;
+    font-weight: 700;
     cursor: pointer;
   }
 
   .icon-btn:hover:not(:disabled) {
-    background: var(--surface-hover);
-    color: var(--text);
+    background: rgba(24, 24, 27, 0.08);
+    color: var(--sp-ink);
   }
 
   .icon-btn:disabled {
-    opacity: 0.32;
+    opacity: 0.3;
     cursor: not-allowed;
   }
 
   .icon-btn.muted {
-    color: var(--text-subtle);
-    opacity: 0.55;
+    color: #a1a1aa;
   }
 
   .icon-btn.danger:hover:not(:disabled) {
-    color: #fca5a5;
-    background: var(--err-dim);
+    color: #991b1b;
+    background: #fee2e2;
   }
 
   .variant-area {
     display: flex;
     flex-direction: column;
-    gap: 0.3rem;
-    padding: 0.35rem 0.45rem 0.45rem;
-    border-top: 1px solid var(--border);
-    background: var(--surface-inset);
+    gap: 0.26rem;
+    padding: 0.32rem 0.38rem 0.38rem;
+    border-top: 1.5px solid var(--sp-ink);
+    background: var(--sp-surface);
   }
 
   .variant-chip {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.3rem;
-    padding: 0.25rem 0.35rem;
-    border-radius: 5px;
-    border: 1px solid var(--border);
-    background: var(--surface);
+    gap: 0.25rem;
+    padding: 0.2rem 0.3rem;
+    border-radius: 6px;
+    border: 1.5px solid #d4d4d8;
+    background: var(--sp-bg);
   }
 
   .variant-chip.active {
-    border-color: var(--accent);
-    background: var(--accent-dim);
+    border-color: var(--sp-ink);
+    background: var(--sp-sky-soft);
   }
 
   .variant-pick {
@@ -2294,22 +2653,24 @@
     min-width: 0;
     display: flex;
     align-items: center;
-    gap: 0.45rem;
+    gap: 0.4rem;
     border: 0;
     background: transparent;
     padding: 0;
     text-align: left;
     cursor: pointer;
-    color: var(--text);
-    font-size: 0.79rem;
+    color: var(--sp-ink);
+    font-family: var(--sp-sans);
+    font-size: 0.77rem;
+    font-weight: 600;
   }
 
   .variant-thumb {
-    width: 24px;
-    height: 24px;
+    width: 22px;
+    height: 22px;
     border-radius: 4px;
-    border: 1px solid var(--border-strong);
-    background: #1a1f28;
+    border: 1.5px solid var(--sp-ink);
+    background: #ffffff;
     overflow: hidden;
     flex: none;
     display: flex;
@@ -2332,29 +2693,30 @@
   .rename-input {
     width: 100%;
     min-width: 0;
-    padding: 0.1rem 0.3rem;
+    padding: 0.08rem 0.28rem;
     border-radius: 4px;
-    border: 1px solid var(--accent);
-    background: var(--surface-inset);
-    color: var(--text);
-    font-size: 0.78rem;
+    border: 1.5px solid var(--sp-ink);
+    background: #ffffff;
+    color: var(--sp-ink);
+    font-size: 0.76rem;
   }
 
   .variant-actions {
     display: flex;
     align-items: center;
-    gap: 2px;
+    gap: 1px;
     flex: none;
   }
 
   .mini-btn {
-    width: 1.3rem;
-    height: 1.3rem;
+    width: 1.24rem;
+    height: 1.24rem;
     border: 0;
     border-radius: 3px;
     background: transparent;
-    color: var(--text-subtle);
-    font-size: 0.75rem;
+    color: var(--sp-muted);
+    font-size: 0.74rem;
+    font-weight: 700;
     cursor: pointer;
     display: inline-flex;
     align-items: center;
@@ -2362,41 +2724,50 @@
   }
 
   .mini-btn:hover {
-    background: var(--surface-hover);
-    color: var(--text);
+    background: rgba(24, 24, 27, 0.08);
+    color: var(--sp-ink);
   }
 
   .mini-btn.danger:hover {
-    color: #fca5a5;
-    background: var(--err-dim);
+    color: #991b1b;
+    background: #fee2e2;
   }
 
   .add-trait-btn {
     width: 100%;
-    padding: 0.34rem 0.5rem;
-    border-radius: 4px;
-    border: 1px dashed var(--border-strong);
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 0.76rem;
-    font-weight: 500;
+    padding: 0.28rem 0.45rem;
+    border-radius: 6px;
+    border: 1.5px dashed var(--sp-ink);
+    background: var(--sp-bg);
+    color: var(--sp-ink);
+    font-family: var(--sp-sans);
+    font-size: 0.74rem;
+    font-weight: 700;
     cursor: pointer;
     text-align: center;
   }
 
   .add-trait-btn:hover {
-    border-color: var(--accent-border);
-    color: var(--accent-strong);
-    background: var(--accent-dim);
+    background: var(--sp-yellow-soft);
   }
 
+  /* Responsive: Tablet (768x1024) */
   @media (max-width: 1060px) {
     .studio-grid {
-      grid-template-columns: 204px minmax(0, 1fr);
+      grid-template-columns: minmax(0, 1fr) 210px;
     }
 
     .layers-panel {
       grid-column: 1 / -1;
+      order: 3;
+    }
+
+    .canvas-stage {
+      order: 1;
+    }
+
+    .tools-panel {
+      order: 2;
     }
 
     .category-list {
@@ -2404,13 +2775,40 @@
     }
   }
 
+  /* Responsive: Mobile (390x844) */
   @media (max-width: 720px) {
     .studio-grid {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
+    }
+
+    .studio-topbar {
+      padding: 0.45rem;
+    }
+
+    .mode-bar,
+    .bundle-actions {
+      width: 100%;
+      justify-content: space-between;
+    }
+
+    .inline-name {
+      flex: 1 1 100%;
     }
 
     .inline-name .text-input {
       width: 100%;
+    }
+
+    .canvas-frame {
+      width: min(100%, 360px);
+    }
+
+    .status-summary {
+      margin-left: 0;
+    }
+
+    .project-menu-popover {
+      right: 0;
     }
   }
 </style>

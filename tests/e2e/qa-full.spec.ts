@@ -9,7 +9,7 @@ import { startE2eMediaStub, type E2eMediaStub } from "./media-stub.js";
 import { startE2eRpcStub, type E2eRpcStub } from "./rpc-stub.js";
 import { startE2eAppServer, type E2eAppServer } from "./static-server.js";
 
-const SCREENSHOT_DIR = "/tmp/pylon-qa-polish";
+const SCREENSHOT_DIR = "/tmp/pylon-sunny-ui";
 const STUB_PYLON_API_KEY = "pyl_sk_qa_full_never_leak_api_key";
 const UNRELATED_COLLECTION_ID = "d".repeat(64);
 
@@ -110,6 +110,30 @@ async function assertAllVisibleImagesLoaded(page: Page, label: string) {
   }
 }
 
+async function openProjectMenu(page: Page) {
+  if ((await page.getByTestId("studio-project-menu").count()) === 0) {
+    await page.getByTestId("studio-project-menu-btn").click();
+  }
+  await expect(page.getByTestId("studio-project-menu")).toBeVisible();
+}
+
+const VIEWPORTS = [
+  { width: 1280, height: 800 },
+  { width: 768, height: 1024 },
+  { width: 390, height: 844 },
+];
+
+async function assertResponsiveClean(page: Page, label: string) {
+  const original = page.viewportSize() ?? { width: 1280, height: 800 };
+  for (const vp of VIEWPORTS) {
+    await page.setViewportSize(vp);
+    await page.waitForTimeout(100);
+    await assertNoHorizontalOverflow(page, `${label} ${vp.width}x${vp.height}`);
+    await assertAllVisibleImagesLoaded(page, `${label} ${vp.width}x${vp.height}`);
+  }
+  await page.setViewportSize(original);
+}
+
 test.describe("Exhaustive Cross-Stage Chrome QA", () => {
   test("Stage 1 -> Stage 2 -> Stage 3 (+ auto-publish) -> Stage 4 (scoped Drops) -> Stage 5 (multi-buy, caps, Creator Manager) + keyboard nav + responsive", async ({
     page,
@@ -167,26 +191,73 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
     try {
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.goto(appServer.baseUrl, { waitUntil: "networkidle" });
-      await expect(page.getByText("All services ready")).toBeVisible();
 
-      // --- KEYBOARD TAB NAVIGATION ---
+      // --- DEFAULT LANDING: #/drops, no diagnostics, no stepper ---
+      await expect(page.getByTestId("drops-directory")).toBeVisible();
+      await expect(page.locator("aside.drops-sidebar")).toBeVisible();
+      const desktopSidebarPos = await page
+        .locator("aside.drops-sidebar")
+        .evaluate((el) => getComputedStyle(el).position);
+      expect(desktopSidebarPos).toBe("sticky");
+      const landingText = await page.locator("body").innerText();
+      for (const gone of [
+        "Server Health",
+        "Probe WASM Prover",
+        "All services ready",
+        "MAX PNG",
+        "MAX MANIFEST",
+        "MINT_NFTS",
+      ]) {
+        expect(landingText, `diagnostic text "${gone}" leaked on landing`).not.toContain(gone);
+      }
+      await expect(page.locator("#tab-studio")).toHaveCount(0);
+      await expect(page.getByRole("link", { name: "Drops", exact: true })).toBeVisible();
+      await page.screenshot({ path: path.join(SCREENSHOT_DIR, "00-drops-home-desktop.png") });
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.waitForTimeout(150);
+      await assertNoHorizontalOverflow(page, "Drops home 390x844");
+      await page.screenshot({ path: path.join(SCREENSHOT_DIR, "00-drops-home-mobile.png") });
+      await page.setViewportSize({ width: 1280, height: 800 });
+
+      // --- + Create enters 1. Studio -> 2. Generate -> 3. Launch ---
+      await page.locator("header").getByRole("link", { name: /\+ Create/ }).click();
+      await expect(page).toHaveURL(/#\/studio$/);
+      await expect(page.locator("#tab-studio")).toHaveAttribute("aria-selected", "true");
+      await expect(page.locator('[aria-label="Create collection steps"] [role="tab"]')).toHaveCount(3);
+      await expect(page.locator("#tab-drops")).toHaveCount(0);
+      await expect(page.locator("#tab-studio")).toContainText("1.");
+      await expect(page.locator("#tab-generate")).toContainText("2.");
+      await expect(page.locator("#tab-launch")).toContainText("3.");
+
+      // --- KEYBOARD STEPPER NAVIGATION ---
       await page.locator("#tab-studio").focus();
       await page.keyboard.press("ArrowRight");
       await expect(page.locator("#tab-generate")).toHaveAttribute("aria-selected", "true");
       await page.keyboard.press("End");
-      await expect(page.locator("#tab-drops")).toHaveAttribute("aria-selected", "true");
+      await expect(page.locator("#tab-launch")).toHaveAttribute("aria-selected", "true");
       await page.keyboard.press("Home");
       await expect(page.locator("#tab-studio")).toHaveAttribute("aria-selected", "true");
+
+      // Studio declutter: canvas above the fold, hidden file inputs, no marketing blurb
+      const canvasBox = await page.getByTestId("studio-canvas").boundingBox();
+      expect(canvasBox).toBeTruthy();
+      expect(canvasBox!.y + canvasBox!.height).toBeLessThanOrEqual(800);
+      await expect(page.getByText("CLIENT-SIDE ZK PROVING")).toHaveCount(0);
+      await expect(page.getByText("No file chosen")).toHaveCount(0);
+      await expect(page.getByTestId("studio-project-menu-btn")).toBeVisible();
+      await page.screenshot({ path: path.join(SCREENSHOT_DIR, "01-studio-workbench.png") });
 
       // --- STAGE 1: STUDIO ---
       const canvas = page.getByTestId("studio-canvas");
       await page.getByTestId("studio-mode-freehand").click();
+      await expect(page.getByTestId("studio-brush-smoothing")).toBeVisible();
       await page.getByTestId("studio-color-input").fill("#f59e0b");
       await drawStroke(canvas, [0.2, 0.25], [0.8, 0.75]);
       await expect(page.getByTestId("studio-undo")).toBeEnabled();
 
       // Switch to Pixel Grid 32x32
       await page.getByTestId("studio-mode-pixel").click();
+      await expect(page.getByTestId("studio-brush-smoothing")).toHaveCount(0);
       await page.getByTestId("studio-symmetry-toggle").click();
       await page.getByTestId("studio-tool-fill").click();
       await page.getByTestId("studio-color-input").fill("#1e293b");
@@ -250,10 +321,12 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
 
       // Export & re-import Studio .zip
       const studioDlP = page.waitForEvent("download");
+      await openProjectMenu(page);
       await page.getByTestId("studio-export-zip").click();
       const studioDl = await studioDlP;
       const studioZipPath = await studioDl.path();
       const studioZipBytes = await (await import("node:fs/promises")).readFile(studioZipPath!);
+      await openProjectMenu(page);
       await page.getByTestId("studio-clear-project").click();
       await expect(page.locator('[data-category-name="Aura"]')).toHaveCount(0);
       await page.getByTestId("studio-import-zip").setInputFiles({
@@ -269,9 +342,11 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
       );
 
       await page.screenshot({
-        path: path.join(SCREENSHOT_DIR, "01-studio.png"),
+        path: path.join(SCREENSHOT_DIR, "01-studio-full.png"),
         fullPage: true,
       });
+
+      await assertResponsiveClean(page, "Studio");
 
       // --- STAGE 2: GENERATE ---
       await page.locator("#tab-generate").click();
@@ -302,10 +377,12 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
       const secondRunText = await page.getByTestId("gen-edition-card").allInnerTexts();
       expect(secondRunText).toEqual(firstRunText);
 
+      await page.screenshot({ path: path.join(SCREENSHOT_DIR, "02-generate-viewport.png") });
       await page.screenshot({
         path: path.join(SCREENSHOT_DIR, "02-generate.png"),
         fullPage: true,
       });
+      await assertResponsiveClean(page, "Generate");
 
       // Export Asset Pack zip
       const packDlP = page.waitForEvent("download");
@@ -315,6 +392,9 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
 
       // --- STAGE 3: LAUNCH + AUTO-PUBLISH TO DROPS ---
       await page.getByTestId("gen-proceed-launch").click();
+
+      await page.screenshot({ path: path.join(SCREENSHOT_DIR, "03-launch-viewport.png") });
+      await assertResponsiveClean(page, "Launch");
 
       // Invalid secret shows clear error
       await page.getByTestId("launch-wallet-mode").selectOption("spend");
@@ -419,6 +499,7 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
         path: path.join(SCREENSHOT_DIR, "04-launch-drops-published.png"),
         fullPage: true,
       });
+      await assertResponsiveClean(page, "Launch published");
 
       // Click View Drop & Manage -> opens Stage 5 directly!
       await page.getByTestId("launch-view-drop-link").click();
@@ -596,6 +677,7 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.getByTestId("drop-back-btn").click();
       await expect(page.getByTestId("drops-directory")).toBeVisible();
+      await expect(page.locator("aside.drops-sidebar")).toBeVisible();
       await expect(page.getByTestId("drop-card")).toHaveCount(1);
       await expect(page.locator(`[data-collection-id="${UNRELATED_COLLECTION_ID}"]`)).toHaveCount(0);
       await expect(page.locator(`[data-collection-id="${rpcStub.fixtureCollectionId}"]`)).toBeVisible();
@@ -622,18 +704,20 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
         await assertNoHorizontalOverflow(page, vp.label);
       }
 
-      // Assert 390x844 stacked mobile toolbar layout
+      // Assert 390x844 stacked mobile sidebar controls layout
       const mobileToolbar = await page.evaluate(() => {
-        const controls = document.querySelector(".toolbar-controls") as HTMLElement | null;
+        const sidebar = document.querySelector("aside.drops-sidebar") as HTMLElement | null;
+        const controls = document.querySelector(".sidebar-controls") as HTMLElement | null;
         const search = document.querySelector(
           '[data-testid="drops-search-input"]',
         ) as HTMLInputElement | null;
         const sort = document.querySelector(
-          ".toolbar-controls select",
+          '[data-testid="drops-sort-select"]',
         ) as HTMLSelectElement | null;
-        if (!controls || !search || !sort) {
+        if (!sidebar || !controls || !search || !sort) {
           return { found: false as const };
         }
+        const sidebarStyle = getComputedStyle(sidebar);
         const controlsStyle = getComputedStyle(controls);
         const searchStyle = getComputedStyle(search);
         const controlsRect = controls.getBoundingClientRect();
@@ -651,7 +735,8 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
         const availablePlaceholderWidth = search.clientWidth - padLeft - padRight;
         return {
           found: true as const,
-          flexDirection: controlsStyle.flexDirection,
+          sidebarPosition: sidebarStyle.position,
+          display: controlsStyle.display,
           controlsWidth: controlsRect.width,
           searchWidth: searchRect.width,
           sortWidth: sortRect.width,
@@ -663,7 +748,8 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
       });
       expect(mobileToolbar.found).toBe(true);
       if (mobileToolbar.found) {
-        expect(mobileToolbar.flexDirection).toBe("column");
+        expect(mobileToolbar.sidebarPosition).toBe("static");
+        expect(["grid", "flex"]).toContain(mobileToolbar.display);
         expect(mobileToolbar.sortStackedBelowSearch).toBe(true);
         expect(mobileToolbar.sortWidth).toBeGreaterThanOrEqual(mobileToolbar.controlsWidth - 2);
         expect(mobileToolbar.searchWidth).toBeGreaterThanOrEqual(mobileToolbar.controlsWidth - 2);
@@ -754,6 +840,10 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
     try {
       await page.goto(`${appServer.baseUrl}/#/drops`, { waitUntil: "networkidle" });
       await expect(page.getByTestId("drops-unconfigured")).toBeVisible();
+      const bodyText = await page.locator("body").innerText();
+      for (const leak of ["SUPABASE", "apps/server", "/api/", "X-Creator-Token", "Hono"]) {
+        expect(bodyText).not.toContain(leak);
+      }
       expect(pageErrors).toEqual([]);
       expect(consoleErrors).toEqual([]);
     } finally {

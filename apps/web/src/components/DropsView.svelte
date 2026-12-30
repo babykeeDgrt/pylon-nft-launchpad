@@ -198,15 +198,15 @@
   function phaseBadgeClass(phase: DropPhase): string {
     switch (phase) {
       case "live":
-        return "pill pill-ok";
+        return "badge badge-live";
       case "allowlist":
-        return "pill pill-accent";
+        return "badge badge-allowlist";
       case "upcoming":
-        return "pill pill-info";
+        return "badge badge-upcoming";
       case "completed":
-        return "pill";
+        return "badge badge-completed";
       case "ended":
-        return "pill pill-err";
+        return "badge badge-ended";
     }
   }
 
@@ -282,121 +282,157 @@
   });
 </script>
 
-<div class="drops-root" data-testid="drops-directory">
-  <section class="drops-header">
-    <div class="drops-head-copy">
-      <div class="drops-eyebrow mono">CURATED DROP REGISTRY · PARANO1D v2.1.0</div>
-      <h2 class="drops-title">Launchpad Drops</h2>
-      <p class="drops-sub">
-        Discover collections launched exclusively through Pylon NFT Launchpad. Non-custodial
-        <span class="mono">list_nft</span> / <span class="mono">buy_nft</span> drops with live
-        supply progress and server-synced countdowns.
-      </p>
+<div class="drops-layout" data-testid="drops-directory">
+  <aside class="drops-sidebar" aria-label="Drops navigation and filters">
+    <a href="#/studio" class="drops-btn drops-btn-primary sidebar-cta">
+      <span aria-hidden="true">+</span>
+      <span>Create Drop</span>
+    </a>
+
+    <div class="sidebar-section">
+      <span class="sidebar-label">Browse</span>
+      <div class="phase-tabs" role="tablist" aria-label="Filter drops by phase">
+        {#each PHASE_TABS as tab (tab.id)}
+          <button
+            type="button"
+            role="tab"
+            class={["phase-tab", { active: phaseFilter === tab.id }]}
+            aria-selected={phaseFilter === tab.id}
+            data-testid={`drops-phase-tab-${tab.id}`}
+            onclick={() => (phaseFilter = tab.id)}
+          >
+            <span class="tab-label">{tab.label}</span>
+            <span class="tab-count mono">{phaseCounts[tab.id]}</span>
+          </button>
+        {/each}
+      </div>
     </div>
 
-    <div class="drops-head-actions">
-      {#if currentHeight !== null}
-        <span class="pill mono" data-testid="drops-chain-height">
-          Block #{currentHeight.toLocaleString("en-US")}
-        </span>
-      {/if}
-      <button
-        type="button"
-        class="btn btn-ghost btn-sm"
-        data-testid="drops-refresh-btn"
-        disabled={loading || refreshing}
-        onclick={() => void loadDrops(true)}
-      >
-        {refreshing ? "Refreshing…" : "Refresh"}
-      </button>
-    </div>
-  </section>
+    <div class="sidebar-divider"></div>
 
-  {#if dropsConfigured === false || notConfigured}
-    <div class="notice-card" role="status" data-testid="drops-unconfigured">
-      <div class="notice-title">Drops registry is not configured on this server</div>
-      <p class="notice-body">
-        Configure <span class="mono">SUPABASE_URL</span> and
-        <span class="mono">SUPABASE_SECRET_KEY</span> on <span class="mono">apps/server</span>
-        to enable the curated Drops directory. Studio, Generate, and on-chain Launch continue to
-        work independently.
-      </p>
-      {#if errorMessage}
-        <p class="notice-detail mono">{errorMessage}</p>
-      {/if}
-    </div>
-  {:else if errorMessage}
-    <div class="alert-card" role="alert" data-testid="drops-error">
-      <span class="alert-title">Could not load drops</span>
-      <p class="alert-body">{errorMessage}</p>
-    </div>
-  {/if}
+    <div class="sidebar-section">
+      <span class="sidebar-label">Filter &amp; Sort</span>
+      <div class="sidebar-controls">
+        <label class="sidebar-field">
+          <span class="visually-hidden">Search drops</span>
+          <input
+            type="search"
+            class="control-input"
+            placeholder="Search name, ID, creator…"
+            bind:value={searchQuery}
+            data-testid="drops-search-input"
+          />
+        </label>
 
-  <div class="toolbar">
-    <div class="phase-tabs" role="tablist" aria-label="Filter drops by phase">
-      {#each PHASE_TABS as tab (tab.id)}
+        <label class="sidebar-field">
+          <span class="visually-hidden">Sort drops</span>
+          <select
+            class="control-input"
+            bind:value={sortBy}
+            data-testid="drops-sort-select"
+          >
+            <option value="newest">Sort: Newest</option>
+            <option value="ending_soon">Sort: Ending Soon</option>
+            <option value="most_sold">Sort: Most Sold</option>
+            <option value="price_asc">Price: Low → High</option>
+            <option value="price_desc">Price: High → Low</option>
+          </select>
+        </label>
+      </div>
+    </div>
+
+    <div class="sidebar-divider"></div>
+
+    <div class="sidebar-section">
+      <span class="sidebar-label">Actions</span>
+      <div class="sidebar-actions">
         <button
           type="button"
-          role="tab"
-          class={["phase-tab", { active: phaseFilter === tab.id }]}
-          aria-selected={phaseFilter === tab.id}
-          data-testid={`drops-phase-tab-${tab.id}`}
-          onclick={() => (phaseFilter = tab.id)}
+          class="drops-btn drops-btn-secondary drops-btn-sm sidebar-refresh-btn"
+          data-testid="drops-refresh-btn"
+          disabled={loading || refreshing}
+          onclick={() => void loadDrops(true)}
         >
-          <span>{tab.label}</span>
-          <span class="tab-count mono">{phaseCounts[tab.id]}</span>
+          {refreshing ? "Refreshing…" : "Refresh"}
         </button>
-      {/each}
+
+        {#if currentHeight !== null}
+          <span class="meta-chip mono" data-testid="drops-chain-height">
+            Block #{currentHeight.toLocaleString("en-US")}
+          </span>
+        {/if}
+      </div>
     </div>
 
-    <div class="toolbar-controls">
-      <label class="search-wrap">
-        <span class="visually-hidden">Search drops</span>
-        <input
-          type="search"
-          class="control-input"
-          placeholder="Search name, ID, creator…"
-          bind:value={searchQuery}
-          data-testid="drops-search-input"
-        />
-      </label>
+    <div class="sidebar-footer">
+      <div class="sidebar-stats mono">
+        <span>{phaseCounts.all} {phaseCounts.all === 1 ? "drop" : "drops"}</span>
+        <span aria-hidden="true">·</span>
+        <span>{phaseCounts.live} live</span>
+      </div>
+      <a
+        href={NOIDIUM_NFTS_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="sidebar-ext-link"
+      >
+        Explore on Noidium ↗
+      </a>
+    </div>
+  </aside>
 
-      <label class="sort-wrap">
-        <span class="visually-hidden">Sort drops</span>
-        <select
-          class="control-input"
-          bind:value={sortBy}
-          data-testid="drops-sort-select"
-        >
-          <option value="newest">Newest</option>
-          <option value="ending_soon">Ending Soon</option>
-          <option value="most_sold">Most Sold</option>
-          <option value="price_asc">Price: Low → High</option>
-          <option value="price_desc">Price: High → Low</option>
-        </select>
-      </label>
-    </div>
-  </div>
+  <div class="drops-main">
+    <section class="drops-header">
+      <div class="drops-head-copy">
+        <div class="drops-eyebrow-row">
+          <span class="badge badge-zk">ZK-Verified Drops</span>
+          <span class="badge badge-sun">Non-Custodial</span>
+        </div>
+        <h2 class="drops-title">Launchpad Drops</h2>
+        <p class="drops-sub">
+          Discover original collections launched exclusively on Pylon Launchpad with live supply
+          progress, fair mint caps, and synced countdowns.
+        </p>
+      </div>
+    </section>
 
-  {#if loading}
-    <div class="empty-state" role="status">
-      <p class="empty-title">Loading Launchpad drops…</p>
-    </div>
-  {:else if filteredDrops.length === 0}
-    <div class="empty-state" data-testid="drops-empty">
-      <p class="empty-title">
-        {drops.length === 0
-          ? "No collections launched here yet"
-          : `No ${phaseFilter === "all" ? "" : phaseFilter + " "}drops match your filter`}
-      </p>
-      <p class="empty-body">
-        {drops.length === 0
-          ? "Finish a collection in Stage 3 (Launch) and enable Publish to Launchpad Drops to appear here."
-          : "Try switching phase tabs or clearing your search query."}
-      </p>
-    </div>
-  {:else}
-    <div class="drops-grid" data-testid="drops-grid">
+    {#if dropsConfigured === false || notConfigured}
+      <div class="notice-card" role="status" data-testid="drops-unconfigured">
+        <div class="notice-icon" aria-hidden="true">✦</div>
+        <div class="notice-copy">
+          <div class="notice-title">Drops showcase isn’t open yet</div>
+          <p class="notice-body">
+            Public drop listings are not enabled here right now. You can still design artwork in
+            Studio, generate your collection, and launch on-chain anytime.
+          </p>
+        </div>
+      </div>
+    {:else if errorMessage}
+      <div class="alert-card" role="alert" data-testid="drops-error">
+        <span class="alert-title">Could not load drops</span>
+        <p class="alert-body">{errorMessage}</p>
+      </div>
+    {/if}
+
+    {#if loading}
+      <div class="empty-state" role="status">
+        <p class="empty-title">Loading Launchpad drops…</p>
+      </div>
+    {:else if filteredDrops.length === 0 && !notConfigured && dropsConfigured !== false}
+      <div class="empty-state" data-testid="drops-empty">
+        <p class="empty-title">
+          {drops.length === 0
+            ? "No collections launched here yet"
+            : `No ${phaseFilter === "all" ? "" : phaseFilter + " "}drops match your filter`}
+        </p>
+        <p class="empty-body">
+          {drops.length === 0
+            ? "Finish a collection in Launch and publish it to Drops to showcase it here."
+            : "Try switching phase tabs or clearing your search query."}
+        </p>
+      </div>
+    {:else if filteredDrops.length > 0}
+      <div class="drops-grid" data-testid="drops-grid">
       {#each filteredDropCards as { drop, effectivePrice, isFree, soldPct, mintedPct, countdown } (drop.collectionId)}
         <article
           class="drop-card"
@@ -419,20 +455,35 @@
               />
             {:else}
               <div class="drop-cover-placeholder" aria-hidden="true">
-                <svg viewBox="0 0 64 64" width="44" height="44" fill="none">
-                  <rect width="64" height="64" rx="12" fill="#171c24" stroke="#2f3948" />
-                  <path d="M32 14L48 46H40L32 29L24 46H16L32 14Z" fill="#f59e0b" />
+                <svg viewBox="0 0 64 64" width="52" height="52" fill="none">
+                  <rect
+                    x="2"
+                    y="2"
+                    width="60"
+                    height="60"
+                    rx="12"
+                    fill="#FFF8E7"
+                    stroke="#18181B"
+                    stroke-width="3"
+                  />
+                  <path
+                    d="M32 14L48 46H40L32 29L24 46H16L32 14Z"
+                    fill="#FF5A5F"
+                    stroke="#18181B"
+                    stroke-width="2.5"
+                    stroke-linejoin="round"
+                  />
                 </svg>
               </div>
             {/if}
 
             <div class="cover-badges">
               <span class={phaseBadgeClass(drop.phase)}>
-                <span class="status-dot" aria-hidden="true"></span>
+                <span class="badge-dot" aria-hidden="true"></span>
                 {phaseLabel(drop.phase)}
               </span>
               {#if isFree}
-                <span class="pill pill-accent mono">Free Mint</span>
+                <span class="badge badge-zk mono">Free Mint</span>
               {/if}
             </div>
           </button>
@@ -514,7 +565,12 @@
             <div class="drop-footer">
               <button
                 type="button"
-                class={["btn btn-sm drop-cta", drop.phase === "live" || drop.phase === "allowlist" ? "btn-primary" : "btn-ghost"]}
+                class={[
+                  "drops-btn drops-btn-sm drop-cta",
+                  drop.phase === "live" || drop.phase === "allowlist"
+                    ? "drops-btn-primary"
+                    : "drops-btn-secondary",
+                ]}
                 data-testid="drop-card-open-btn"
                 onclick={() => onSelectDrop(drop.collectionId)}
               >
@@ -536,228 +592,483 @@
     </div>
   {/if}
 
-  {#if lastUpdatedAt}
-    <p class="sync-note mono">
-      Synced {new Date(lastUpdatedAt).toLocaleTimeString()} · Fee credit is
-      {formatNoidCompact(100_000n)} NOID reimbursed to seller per v2.1.0 listing · Launchpad caps
-      are app-layer enforced.
-    </p>
-  {/if}
+    {#if lastUpdatedAt}
+      <p class="sync-note">
+        Synced <span class="mono">{new Date(lastUpdatedAt).toLocaleTimeString()}</span> · Fee credit
+        is <span class="mono">{formatNoidCompact(100_000n)} NOID</span> reimbursed to seller per
+        listing · Drop caps are enforced at checkout.
+      </p>
+    {/if}
+  </div>
 </div>
 
 <style>
-  .drops-root {
-    display: flex;
-    flex-direction: column;
-    gap: 1rem;
+  .drops-layout {
+    display: grid;
+    grid-template-columns: 248px minmax(0, 1fr);
+    gap: 1.25rem;
+    align-items: start;
+    min-width: 0;
+    color: #18181b;
   }
 
+  /* Sticky left sidebar */
+  .drops-sidebar {
+    position: sticky;
+    top: 1.1rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+    padding: 1rem;
+    background: #fff8e7;
+    border: 2px solid #18181b;
+    border-radius: 16px;
+    box-shadow: 3px 3px 0 #18181b;
+    min-width: 0;
+  }
+
+  .sidebar-cta {
+    width: 100%;
+    text-decoration: none;
+    min-height: 2.5rem;
+    font-size: 0.9rem;
+  }
+
+  .sidebar-section {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    min-width: 0;
+  }
+
+  .sidebar-label {
+    font-size: 0.68rem;
+    font-weight: 800;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: #52525b;
+    padding: 0 0.15rem;
+  }
+
+  .sidebar-divider {
+    height: 2px;
+    background: rgba(24, 24, 27, 0.12);
+    border-radius: 999px;
+  }
+
+  .sidebar-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    min-width: 0;
+  }
+
+  .sidebar-field {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .sidebar-actions {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .sidebar-refresh-btn {
+    width: 100%;
+  }
+
+  .sidebar-footer {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    padding-top: 0.65rem;
+    border-top: 2px dashed rgba(24, 24, 27, 0.18);
+  }
+
+  .sidebar-stats {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: #52525b;
+  }
+
+  .sidebar-ext-link {
+    font-size: 0.78rem;
+    font-weight: 700;
+    color: #0284c7;
+    text-decoration: none;
+  }
+
+  .sidebar-ext-link:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .drops-main {
+    display: flex;
+    flex-direction: column;
+    gap: 1.05rem;
+    min-width: 0;
+  }
+
+  /* Hero card with subtle soft dot-grid texture */
   .drops-header {
     display: flex;
-    align-items: flex-end;
+    align-items: center;
     justify-content: space-between;
     gap: 1rem;
     flex-wrap: wrap;
-    padding: 1.1rem 1.2rem;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
+    padding: 1.15rem 1.35rem;
+    background-color: #ffffff;
+    background-image: radial-gradient(rgba(24, 24, 27, 0.09) 1px, transparent 1px);
+    background-size: 16px 16px;
+    border: 2px solid #18181b;
+    border-radius: 16px;
+    box-shadow: 3px 3px 0 #18181b;
   }
 
   .drops-head-copy {
     display: flex;
     flex-direction: column;
-    gap: 0.28rem;
-    max-width: 66ch;
+    gap: 0.38rem;
+    max-width: 62ch;
+    min-width: 0;
   }
 
-  .drops-eyebrow {
-    font-size: 0.7rem;
-    letter-spacing: 0.08em;
-    color: var(--accent-strong);
+  .drops-eyebrow-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
   }
 
   .drops-title {
     margin: 0;
-    font-size: 1.25rem;
-    font-weight: 650;
-    letter-spacing: -0.02em;
-    color: var(--text);
+    font-size: clamp(1.35rem, 2.4vw, 1.75rem);
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    line-height: 1.15;
+    color: #18181b;
   }
 
   .drops-sub {
     margin: 0;
-    font-size: 0.85rem;
-    color: var(--text-muted);
+    font-size: 0.89rem;
+    color: #52525b;
     line-height: 1.48;
   }
 
-  .drops-head-actions {
-    display: flex;
+  /* Sunny Pixel Studio badges */
+  .badge {
+    display: inline-flex;
     align-items: center;
-    gap: 0.5rem;
-    flex-wrap: wrap;
+    gap: 0.35rem;
+    padding: 0.22rem 0.62rem;
+    border-radius: 999px;
+    border: 2px solid #18181b;
+    font-size: 0.72rem;
+    font-weight: 700;
+    line-height: 1.2;
+    white-space: nowrap;
   }
 
-  .btn-sm {
-    min-height: 2rem;
-    padding: 0 0.72rem;
+  .badge-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+    flex: none;
+  }
+
+  .badge-live,
+  .badge-sun {
+    background: #facc15;
+    color: #18181b;
+  }
+
+  .badge-allowlist,
+  .badge-zk {
+    background: #b026ff;
+    color: #ffffff;
+  }
+
+  .badge-upcoming {
+    background: #38bdf8;
+    color: #18181b;
+  }
+
+  .badge-completed {
+    background: #ffffff;
+    color: #18181b;
+  }
+
+  .badge-ended {
+    background: #ffe4e6;
+    color: #9f1239;
+  }
+
+  .meta-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 0.28rem 0.65rem;
+    border-radius: 999px;
+    border: 2px solid #18181b;
+    background: #ffffff;
+    color: #18181b;
+    font-size: 0.74rem;
+    font-weight: 600;
+    white-space: nowrap;
+  }
+
+  /* Buttons */
+  .drops-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    min-height: 2.3rem;
+    padding: 0 0.95rem;
+    border-radius: 10px;
+    border: 2px solid #18181b;
+    font-size: 0.85rem;
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: 2px 2px 0 #18181b;
+    transition: transform 110ms ease, box-shadow 110ms ease, background-color 120ms ease;
+    white-space: nowrap;
+  }
+
+  .drops-btn:hover:not(:disabled) {
+    transform: translate(-1px, -1px);
+    box-shadow: 3px 3px 0 #18181b;
+  }
+
+  .drops-btn:active:not(:disabled) {
+    transform: translate(1px, 1px);
+    box-shadow: 1px 1px 0 #18181b;
+  }
+
+  .drops-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+    box-shadow: none;
+  }
+
+  .drops-btn-sm {
+    min-height: 2.05rem;
+    padding: 0 0.8rem;
     font-size: 0.8rem;
   }
 
+  .drops-btn-primary {
+    background: #ff5a5f;
+    color: #ffffff;
+  }
+
+  .drops-btn-primary:hover:not(:disabled) {
+    background: #e6484d;
+  }
+
+  .drops-btn-secondary {
+    background: #ffffff;
+    color: #18181b;
+  }
+
+  .drops-btn-secondary:hover:not(:disabled) {
+    background: #fff8e7;
+  }
+
+  /* Friendly empty / notice / error cards */
   .notice-card,
   .alert-card {
-    padding: 0.9rem 1.05rem;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--warn-border);
-    background: var(--warn-dim);
+    display: flex;
+    align-items: flex-start;
+    gap: 0.85rem;
+    padding: 1.05rem 1.2rem;
+    border-radius: 14px;
+    border: 2px solid #18181b;
+    box-shadow: 3px 3px 0 #18181b;
+  }
+
+  .notice-card {
+    background: #fff8e7;
+  }
+
+  .notice-icon {
+    flex: none;
+    width: 2.2rem;
+    height: 2.2rem;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 10px;
+    border: 2px solid #18181b;
+    background: #facc15;
+    color: #18181b;
+    font-size: 1rem;
+    font-weight: 800;
+  }
+
+  .notice-copy {
+    min-width: 0;
   }
 
   .alert-card {
-    border-color: var(--err-border);
-    background: var(--err-dim);
+    flex-direction: column;
+    gap: 0.25rem;
+    background: #fef2f2;
   }
 
   .notice-title,
   .alert-title {
-    font-size: 0.88rem;
-    font-weight: 600;
-    color: var(--accent-strong);
+    font-size: 0.94rem;
+    font-weight: 800;
+    color: #18181b;
   }
 
   .alert-title {
-    color: #fca5a5;
+    color: #991b1b;
   }
 
   .notice-body,
   .alert-body {
-    margin: 0.25rem 0 0;
-    font-size: 0.82rem;
-    color: var(--text-muted);
+    margin: 0.22rem 0 0;
+    font-size: 0.85rem;
+    color: #52525b;
+    line-height: 1.48;
   }
 
-  .notice-detail {
-    margin: 0.35rem 0 0;
-    font-size: 0.74rem;
-    color: var(--text-subtle);
+  .alert-body {
+    color: #7f1d1d;
   }
 
-  .toolbar {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 0.75rem;
-    flex-wrap: wrap;
-  }
-
+  /* Phase filter list inside sidebar */
   .phase-tabs {
     display: flex;
-    align-items: center;
-    gap: 0.35rem;
-    overflow-x: auto;
-    padding-bottom: 2px;
+    flex-direction: column;
+    gap: 0.32rem;
+    min-width: 0;
   }
 
   .phase-tab {
-    flex: none;
-    display: inline-flex;
+    width: 100%;
+    display: flex;
     align-items: center;
-    gap: 0.4rem;
-    padding: 0.42rem 0.75rem;
-    border-radius: var(--radius-pill);
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text-muted);
-    font-size: 0.8rem;
-    font-weight: 500;
+    justify-content: space-between;
+    gap: 0.5rem;
+    padding: 0.46rem 0.72rem;
+    border-radius: 10px;
+    border: 2px solid transparent;
+    background: transparent;
+    color: #18181b;
+    font-size: 0.83rem;
+    font-weight: 700;
     cursor: pointer;
-    transition: border-color 120ms ease, background-color 120ms ease, color 120ms ease;
+    text-align: left;
+    transition:
+      background-color 120ms ease,
+      border-color 120ms ease,
+      transform 110ms ease,
+      box-shadow 110ms ease;
   }
 
   .phase-tab:hover {
-    color: var(--text);
-    border-color: var(--border-strong);
+    background: #ffffff;
+    border-color: #18181b;
   }
 
   .phase-tab.active {
-    background: var(--accent-dim);
-    border-color: var(--accent);
-    color: var(--accent-strong);
+    background: #38bdf8;
+    border-color: #18181b;
+    color: #18181b;
+    box-shadow: 2px 2px 0 #18181b;
+  }
+
+  .tab-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .tab-count {
     font-size: 0.72rem;
-    opacity: 0.8;
+    padding: 0.08rem 0.42rem;
+    border-radius: 999px;
+    background: rgba(24, 24, 27, 0.08);
+    flex: none;
   }
 
-  .toolbar-controls {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    flex-wrap: wrap;
+  .phase-tab.active .tab-count {
+    background: rgba(255, 255, 255, 0.75);
   }
 
   .control-input {
-    min-height: 2.1rem;
-    padding: 0 0.65rem;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-strong);
-    background: var(--surface-inset);
-    color: var(--text);
+    width: 100%;
+    min-width: 0;
+    min-height: 2.2rem;
+    padding: 0 0.68rem;
+    border-radius: 10px;
+    border: 2px solid #18181b;
+    background: #ffffff;
+    color: #18181b;
     font-size: 0.82rem;
+    font-weight: 500;
   }
 
-  .search-wrap .control-input {
-    width: min(100%, 230px);
+  .control-input::placeholder {
+    color: #52525b;
   }
 
-  .pill-info {
-    background: var(--info-dim);
-    border-color: var(--info-border);
-    color: #7dd3fc;
-  }
-
+  /* Empty state */
   .empty-state {
-    padding: 2.6rem 1.25rem;
+    padding: 2.8rem 1.35rem;
     text-align: center;
-    background: var(--surface);
-    border: 1px dashed var(--border-strong);
-    border-radius: var(--radius-lg);
+    background: #fff8e7;
+    border: 2px dashed #18181b;
+    border-radius: 16px;
   }
 
   .empty-title {
     margin: 0;
-    font-size: 0.98rem;
-    font-weight: 600;
-    color: var(--text);
+    font-size: 1.05rem;
+    font-weight: 800;
+    color: #18181b;
   }
 
   .empty-body {
-    margin: 0.35rem auto 0;
-    max-width: 52ch;
-    font-size: 0.84rem;
-    color: var(--text-muted);
+    margin: 0.4rem auto 0;
+    max-width: 50ch;
+    font-size: 0.88rem;
+    color: #52525b;
   }
 
+  /* Drops grid & cards */
   .drops-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 280px), 1fr));
-    gap: 1rem;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 275px), 1fr));
+    gap: 1.05rem;
+    min-width: 0;
   }
 
   .drop-card {
     display: flex;
     flex-direction: column;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
+    min-width: 0;
+    background: #ffffff;
+    border: 2px solid #18181b;
+    border-radius: 16px;
+    box-shadow: 3px 3px 0 #18181b;
     overflow: hidden;
-    transition: border-color 140ms ease, transform 140ms ease;
+    transition: transform 130ms ease, box-shadow 130ms ease;
   }
 
   .drop-card:hover {
-    border-color: var(--accent-border);
-    transform: translateY(-1px);
+    transform: translate(-1px, -2px);
+    box-shadow: 4px 5px 0 #18181b;
   }
 
   .drop-cover-btn {
@@ -766,11 +1077,11 @@
     width: 100%;
     padding: 0;
     border: 0;
+    border-bottom: 2px solid #18181b;
     aspect-ratio: 1 / 1;
-    background: var(--surface-inset);
+    background: #fff8e7;
     overflow: hidden;
     cursor: pointer;
-    border-bottom: 1px solid var(--border);
   }
 
   .drop-cover-img {
@@ -787,6 +1098,9 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    background-color: #fff8e7;
+    background-image: radial-gradient(rgba(24, 24, 27, 0.08) 1px, transparent 1px);
+    background-size: 14px 14px;
   }
 
   .cover-badges {
@@ -808,6 +1122,7 @@
     flex-direction: column;
     gap: 0.65rem;
     padding: 0.95rem;
+    min-width: 0;
   }
 
   .drop-title-row {
@@ -815,13 +1130,14 @@
     align-items: baseline;
     justify-content: space-between;
     gap: 0.5rem;
+    min-width: 0;
   }
 
   .drop-name {
     margin: 0;
-    font-size: 1rem;
-    font-weight: 620;
-    color: var(--text);
+    font-size: 1.02rem;
+    font-weight: 800;
+    color: #18181b;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -829,14 +1145,14 @@
 
   .drop-creator {
     font-size: 0.7rem;
-    color: var(--text-subtle);
+    color: #52525b;
     flex: none;
   }
 
   .drop-desc {
-    margin: -0.25rem 0 0;
-    font-size: 0.8rem;
-    color: var(--text-muted);
+    margin: -0.2rem 0 0;
+    font-size: 0.82rem;
+    color: #52525b;
     display: -webkit-box;
     line-clamp: 2;
     -webkit-line-clamp: 2;
@@ -845,13 +1161,13 @@
   }
 
   .price-box {
-    padding: 0.55rem 0.68rem;
-    border-radius: var(--radius-sm);
-    background: var(--surface-inset);
-    border: 1px solid var(--border);
+    padding: 0.58rem 0.72rem;
+    border-radius: 10px;
+    background: #fff8e7;
+    border: 2px solid #18181b;
     display: flex;
     flex-direction: column;
-    gap: 0.15rem;
+    gap: 0.16rem;
   }
 
   .price-main {
@@ -862,48 +1178,49 @@
   }
 
   .price-label {
-    font-size: 0.7rem;
+    font-size: 0.68rem;
+    font-weight: 700;
     text-transform: uppercase;
-    letter-spacing: 0.06em;
-    color: var(--text-subtle);
+    letter-spacing: 0.05em;
+    color: #52525b;
   }
 
   .price-val {
-    font-size: 0.9rem;
-    font-weight: 620;
-    color: var(--text);
+    font-size: 0.92rem;
+    font-weight: 700;
+    color: #18181b;
   }
 
   .fee-note {
-    font-size: 0.68rem;
-    color: var(--text-subtle);
+    font-size: 0.69rem;
+    color: #52525b;
   }
 
   .cap-row {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.3rem;
+    gap: 0.32rem;
   }
 
   .cap-pill {
-    padding: 0.14rem 0.48rem;
-    border-radius: 4px;
-    border: 1px solid var(--border);
-    background: var(--surface-elevated);
+    padding: 0.16rem 0.5rem;
+    border-radius: 6px;
+    border: 1.5px solid #18181b;
+    background: #fffdf7;
     font-size: 0.69rem;
-    color: var(--text-muted);
+    font-weight: 600;
+    color: #18181b;
   }
 
   .cap-pill-accent {
-    border-color: var(--accent-border);
-    background: var(--accent-dim);
-    color: var(--accent-strong);
+    background: #b026ff;
+    color: #ffffff;
   }
 
   .progress-block {
     display: flex;
     flex-direction: column;
-    gap: 0.28rem;
+    gap: 0.3rem;
   }
 
   .progress-meta,
@@ -911,40 +1228,42 @@
     display: flex;
     justify-content: space-between;
     gap: 0.5rem;
-    font-size: 0.72rem;
-    color: var(--text-muted);
+    font-size: 0.73rem;
+    color: #18181b;
+    font-weight: 600;
   }
 
   .progress-sub {
-    font-size: 0.68rem;
-    color: var(--text-subtle);
+    font-size: 0.69rem;
+    font-weight: 500;
+    color: #52525b;
   }
 
   .progress-track {
     position: relative;
-    height: 8px;
+    height: 10px;
     border-radius: 999px;
-    background: var(--surface-inset);
-    border: 1px solid var(--border);
+    background: #fff8e7;
+    border: 2px solid #18181b;
     overflow: hidden;
   }
 
   .progress-minted {
     position: absolute;
     inset: 0 auto 0 0;
-    background: rgba(56, 189, 248, 0.25);
+    background: #bae6fd;
   }
 
   .progress-sold {
     position: absolute;
     inset: 0 auto 0 0;
-    background: var(--accent);
+    background: #ff5a5f;
     border-radius: 999px;
     transition: width 220ms ease;
   }
 
   .progress-sold.done {
-    background: var(--ok);
+    background: #0284c7;
   }
 
   .countdown-row {
@@ -952,20 +1271,21 @@
     align-items: center;
     justify-content: space-between;
     gap: 0.5rem;
-    padding: 0.42rem 0.62rem;
-    border-radius: var(--radius-sm);
-    background: var(--surface-elevated);
-    border: 1px solid var(--border-strong);
+    padding: 0.42rem 0.65rem;
+    border-radius: 10px;
+    background: #e0f2fe;
+    border: 2px solid #18181b;
     font-size: 0.76rem;
   }
 
   .countdown-label {
-    color: var(--text-muted);
+    font-weight: 600;
+    color: #18181b;
   }
 
   .countdown-time {
-    color: var(--accent-strong);
-    font-weight: 600;
+    color: #0369a1;
+    font-weight: 700;
   }
 
   .drop-footer {
@@ -978,54 +1298,90 @@
 
   .drop-cta {
     flex: 1;
+    min-width: 0;
   }
 
   .noidium-mini {
-    font-size: 0.75rem;
-    color: var(--text-subtle);
+    font-size: 0.76rem;
+    font-weight: 700;
+    color: #0284c7;
     white-space: nowrap;
+  }
+
+  .noidium-mini:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
   }
 
   .sync-note {
     margin: 0.2rem 0 0;
-    font-size: 0.72rem;
-    color: var(--text-subtle);
+    font-size: 0.74rem;
+    color: #52525b;
   }
 
-  @media (max-width: 640px) {
-    .toolbar-controls {
-      width: 100%;
+  @media (max-width: 900px) {
+    .drops-layout {
+      grid-template-columns: 1fr;
     }
 
-    .search-wrap,
-    .search-wrap .control-input,
-    .sort-wrap,
-    .sort-wrap .control-input {
-      flex: 1;
-      width: 100%;
+    .drops-sidebar {
+      position: static;
+      gap: 0.75rem;
+      padding: 0.9rem;
+    }
+
+    .phase-tabs {
+      flex-direction: row;
+      flex-wrap: wrap;
+      gap: 0.35rem;
+    }
+
+    .phase-tab {
+      width: auto;
+      border-color: #18181b;
+      background: #ffffff;
+      border-radius: 999px;
+      padding: 0.34rem 0.68rem;
+      font-size: 0.77rem;
+    }
+
+    .sidebar-controls {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 0.5rem;
+    }
+
+    .sidebar-actions {
+      flex-direction: row;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+
+    .sidebar-refresh-btn {
+      width: auto;
+    }
+
+    .sidebar-footer {
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 0.5rem;
     }
   }
 
   @media (max-width: 560px) {
-    .toolbar-controls {
-      flex-direction: column;
-      align-items: stretch;
+    .drops-header {
+      padding: 1rem;
     }
 
-    .search-wrap,
-    .sort-wrap {
-      flex: none;
-      width: 100%;
-    }
-
-    .phase-tabs {
-      flex-wrap: wrap;
-      overflow-x: visible;
+    .sidebar-controls {
+      grid-template-columns: 1fr;
     }
 
     .phase-tab {
-      padding: 0.36rem 0.62rem;
-      font-size: 0.76rem;
+      padding: 0.32rem 0.58rem;
+      font-size: 0.74rem;
     }
   }
 </style>

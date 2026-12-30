@@ -11,8 +11,7 @@ import { startE2eMediaStub, type E2eMediaStub } from "./media-stub.js";
 import { startE2eRpcStub, type E2eRpcStub } from "./rpc-stub.js";
 import { startE2eAppServer, type E2eAppServer } from "./static-server.js";
 
-const BRAIN_DIR =
-  "/home/michael/.gemini/antigravity/brain/a1db410f-a769-4449-8dcb-b2056b0978af";
+const BRAIN_DIR = "/tmp/pylon-sunny-ui";
 const STUB_PYLON_API_KEY = "pyl_sk_e2e_drops_secret_never_leak";
 const CREATOR_TOKEN = "pyl_ct_e2e_creator_manage_token_0123456789";
 
@@ -293,7 +292,7 @@ test.describe("Pylon Drops Launchpad E2E (Supabase-backed API via MemoryDropsSto
 
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(`${appServer.baseUrl}/#/drops`, { waitUntil: "networkidle" });
-    await expect(page.getByText("All services ready")).toBeVisible();
+    await expect(page.getByText("Server Health")).toHaveCount(0);
 
     // 1. Directory shows all 4 seeded drops with distinct phase tabs
     const dir = page.getByTestId("drops-directory");
@@ -437,6 +436,7 @@ test.describe("Pylon Drops Launchpad E2E (Supabase-backed API via MemoryDropsSto
     );
 
     // 6. Verify LaunchView Drops settings & Free Mint preset button
+    await page.locator("header").getByRole("link", { name: /\+ Create/ }).click();
     await page.locator("#tab-launch").click();
     await page.getByTestId("launch-drops-enabled").check();
     await page.getByTestId("launch-drops-free-mint-btn").click();

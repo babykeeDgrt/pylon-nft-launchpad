@@ -858,18 +858,18 @@
   }
 
   function phaseClass(phase: DropPhase): string {
-    if (phase === "live") return "pill pill-ok";
-    if (phase === "allowlist") return "pill pill-accent";
-    if (phase === "upcoming") return "pill pill-info";
-    if (phase === "ended") return "pill pill-err";
-    return "pill";
+    if (phase === "live") return "badge badge-live";
+    if (phase === "allowlist") return "badge badge-allowlist";
+    if (phase === "upcoming") return "badge badge-upcoming";
+    if (phase === "ended") return "badge badge-ended";
+    return "badge badge-completed";
   }
 
   function editionStatusClass(status: DropEditionStatus): string {
-    if (status === "listed") return "pill pill-ok";
-    if (status === "sold") return "pill pill-accent";
-    if (status === "cancelled") return "pill pill-err";
-    return "pill";
+    if (status === "listed") return "badge badge-live";
+    if (status === "sold") return "badge badge-allowlist";
+    if (status === "cancelled") return "badge badge-ended";
+    return "badge badge-completed";
   }
 
   function toggleTraitFilter(traitType: string, value: string): void {
@@ -944,7 +944,7 @@
   <div class="detail-nav">
     <button
       type="button"
-      class="btn btn-ghost btn-sm"
+      class="dd-btn dd-btn-secondary dd-btn-sm"
       data-testid="drop-back-btn"
       onclick={onBack}
     >
@@ -954,7 +954,7 @@
     <div class="nav-actions">
       <button
         type="button"
-        class="btn btn-ghost btn-sm"
+        class="dd-btn dd-btn-secondary dd-btn-sm"
         data-testid="drop-copy-share-btn"
         onclick={() => void handleCopyShareLink()}
       >
@@ -962,7 +962,7 @@
       </button>
       <button
         type="button"
-        class="btn btn-ghost btn-sm"
+        class="dd-btn dd-btn-secondary dd-btn-sm"
         data-testid="drop-sync-btn"
         disabled={syncing}
         onclick={() => void handleSyncChain()}
@@ -973,7 +973,7 @@
         href={NOIDIUM_NFTS_URL}
         target="_blank"
         rel="noopener noreferrer"
-        class="btn btn-ghost btn-sm"
+        class="dd-btn dd-btn-secondary dd-btn-sm"
         data-testid="drop-noidium-link"
       >
         Trade on Noidium ↗
@@ -1009,9 +1009,24 @@
           />
         {:else}
           <div class="hero-placeholder" aria-hidden="true">
-            <svg viewBox="0 0 64 64" width="64" height="64" fill="none">
-              <rect width="64" height="64" rx="12" fill="#171c24" stroke="#2f3948" />
-              <path d="M32 14L48 46H40L32 29L24 46H16L32 14Z" fill="#f59e0b" />
+            <svg viewBox="0 0 64 64" width="68" height="68" fill="none">
+              <rect
+                x="2"
+                y="2"
+                width="60"
+                height="60"
+                rx="12"
+                fill="#FFF8E7"
+                stroke="#18181B"
+                stroke-width="3"
+              />
+              <path
+                d="M32 14L48 46H40L32 29L24 46H16L32 14Z"
+                fill="#FF5A5F"
+                stroke="#18181B"
+                stroke-width="2.5"
+                stroke-linejoin="round"
+              />
             </svg>
           </div>
         {/if}
@@ -1020,17 +1035,17 @@
       <div class="hero-copy">
         <div class="hero-badges">
           <span class={phaseClass(livePhase)} data-testid="drop-detail-phase">
-            <span class="status-dot" aria-hidden="true"></span>
+            <span class="badge-dot" aria-hidden="true"></span>
             {livePhase}
           </span>
           {#if isFreeMint}
-            <span class="pill pill-accent mono">Free Mint (min)</span>
+            <span class="badge badge-zk mono">Free Mint (min)</span>
           {/if}
           {#if drop.allowlistEnabled}
-            <span class="pill">Allowlist Enabled</span>
+            <span class="badge badge-completed">Allowlist Enabled</span>
           {/if}
           {#if detail.currentHeight !== null}
-            <span class="pill mono">Block #{detail.currentHeight.toLocaleString("en-US")}</span>
+            <span class="badge badge-completed mono">Block #{detail.currentHeight.toLocaleString("en-US")}</span>
           {/if}
         </div>
 
@@ -1106,7 +1121,7 @@
         <div class="hero-cta-row">
           <button
             type="button"
-            class="btn btn-primary"
+            class="dd-btn dd-btn-primary"
             data-testid="drop-open-buy-btn"
             onclick={scrollToBuyPanel}
             disabled={livePhase === "completed" || livePhase === "ended"}
@@ -1134,7 +1149,7 @@
               Unlock inside the browser Web Worker only — zero secrets leave your device.
             </p>
           </div>
-          <span class={wallet ? "pill pill-ok" : "pill"}>{wallet ? "Unlocked" : "Locked"}</span>
+          <span class={wallet ? "badge badge-live" : "badge badge-completed"}>{wallet ? "Unlocked" : "Locked"}</span>
         </div>
 
         <div class="wallet-fields">
@@ -1184,7 +1199,7 @@
           <div class="btn-row">
             <button
               type="button"
-              class="btn btn-primary btn-sm"
+              class="dd-btn dd-btn-primary dd-btn-sm"
               data-testid="drop-unlock-btn"
               disabled={walletBusy || !rawSecretHex.trim() || isBuying}
               onclick={() => void handleUnlockWallet()}
@@ -1194,7 +1209,7 @@
             {#if wallet}
               <button
                 type="button"
-                class="btn btn-danger-ghost btn-sm"
+                class="dd-btn dd-btn-danger dd-btn-sm"
                 data-testid="drop-lock-btn"
                 disabled={isBuying}
                 onclick={handleLockWallet}
@@ -1223,7 +1238,7 @@
               <span class="mono">Selected: #{selectedSerials.join(", #")}</span>
               <button
                 type="button"
-                class="btn btn-ghost btn-xs"
+                class="dd-btn dd-btn-secondary dd-btn-xs"
                 onclick={() => (selectedSerials = [])}
               >
                 Clear
@@ -1259,7 +1274,7 @@
 
           <button
             type="button"
-            class="btn btn-primary"
+            class="dd-btn dd-btn-primary"
             data-testid="drop-buy-submit-btn"
             disabled={!wallet ||
               isBuying ||
@@ -1320,7 +1335,7 @@
           />
           <button
             type="button"
-            class="btn btn-ghost btn-sm"
+            class="dd-btn dd-btn-secondary dd-btn-sm"
             data-testid="drop-eligibility-btn"
             disabled={eligibilityLoading || !eligibilityAddress.trim()}
             onclick={() => void handleCheckEligibility()}
@@ -1332,11 +1347,11 @@
         {#if eligibility}
           <div class="elig-card" data-testid="drop-eligibility-result">
             <div class="elig-head">
-              <span class={eligibility.canBuyNow ? "pill pill-ok" : "pill pill-warn"}>
+              <span class={eligibility.canBuyNow ? "badge badge-live" : "badge badge-ended"}>
                 {eligibility.canBuyNow ? "Eligible to Buy" : "Cannot Buy Now"}
               </span>
               {#if eligibility.isAllowlisted}
-                <span class="pill pill-accent">Allowlisted</span>
+                <span class="badge badge-zk">Allowlisted</span>
               {/if}
             </div>
             <dl class="kv-list">
@@ -1395,22 +1410,21 @@
         <div>
           <h3 class="panel-title">Creator Manager</h3>
           <p class="panel-sub">
-            Authenticated via per-collection <span class="mono">X-Creator-Token</span> (SHA-256
-            hashed on server).
+            Manage settings, allowlist, and listings with your collection creator token.
           </p>
         </div>
         <div class="btn-row">
           {#if creatorToken}
             <button
               type="button"
-              class="btn btn-ghost btn-sm"
+              class="dd-btn dd-btn-secondary dd-btn-sm"
               onclick={() => (managerOpen = !managerOpen)}
             >
               {managerOpen ? "Collapse" : "Open Manager"}
             </button>
             <button
               type="button"
-              class="btn btn-danger-ghost btn-sm"
+              class="dd-btn dd-btn-danger dd-btn-sm"
               onclick={handleForgetCreatorToken}
             >
               Forget Token
@@ -1431,7 +1445,7 @@
           />
           <button
             type="button"
-            class="btn btn-ghost btn-sm"
+            class="dd-btn dd-btn-secondary dd-btn-sm"
             data-testid="drop-creator-token-save-btn"
             disabled={creatorTokenBusy || !creatorTokenInput.trim()}
             onclick={() => void handleSaveCreatorToken()}
@@ -1516,7 +1530,7 @@
         <div class="btn-row">
           <button
             type="button"
-            class="btn btn-primary btn-sm"
+            class="dd-btn dd-btn-primary dd-btn-sm"
             data-testid="drop-manager-save-btn"
             disabled={managerSaving}
             onclick={() => void handleSaveManagerSettings()}
@@ -1552,7 +1566,7 @@
               </select>
               <button
                 type="button"
-                class="btn btn-ghost btn-sm"
+                class="dd-btn dd-btn-secondary dd-btn-sm"
                 disabled={allowlistLoading}
                 onclick={() => void handleLoadAllowlist()}
               >
@@ -1560,7 +1574,7 @@
               </button>
               <button
                 type="button"
-                class="btn btn-primary btn-sm"
+                class="dd-btn dd-btn-primary dd-btn-sm"
                 disabled={allowlistLoading}
                 onclick={() => void handleSaveAllowlist()}
               >
@@ -1613,7 +1627,7 @@
           {#if hasActiveFilters}
             <button
               type="button"
-              class="btn btn-ghost btn-sm"
+              class="dd-btn dd-btn-secondary dd-btn-sm"
               data-testid="drop-reset-filters-btn"
               onclick={resetEditionFilters}
             >
@@ -1677,7 +1691,7 @@
               <div class="edition-body">
                 <div class="edition-head">
                   <span class="edition-name">{ed.name ?? `${drop.name} #${ed.serial}`}</span>
-                  <span class={reservedNow && ed.status === "listed" ? "pill pill-warn" : editionStatusClass(ed.status)}>
+                  <span class={reservedNow && ed.status === "listed" ? "badge badge-upcoming" : editionStatusClass(ed.status)}>
                     {reservedNow && ed.status === "listed" ? "reserved" : ed.status}
                   </span>
                 </div>
@@ -1704,7 +1718,7 @@
                   {#if ed.status === "listed" && !isEditionReservedByOther(ed)}
                     <button
                       type="button"
-                      class={["btn btn-xs", isSelected ? "btn-primary" : "btn-ghost"]}
+                      class={["dd-btn dd-btn-xs", isSelected ? "dd-btn-primary" : "dd-btn-secondary"]}
                       data-testid={`drop-select-edition-${ed.serial}`}
                       onclick={() => toggleSerialSelection(ed.serial)}
                     >
@@ -1715,7 +1729,7 @@
                   {#if creatorToken && (ed.status === "unlisted" || ed.status === "cancelled")}
                     <button
                       type="button"
-                      class="btn btn-xs btn-ghost"
+                      class="dd-btn dd-btn-xs dd-btn-secondary"
                       data-testid={`drop-creator-list-${ed.serial}`}
                       disabled={!wallet || creatorActionBusy === ed.serial}
                       onclick={() => void handleCreatorListEdition(ed)}
@@ -1727,7 +1741,7 @@
                   {#if creatorToken && ed.status === "listed"}
                     <button
                       type="button"
-                      class="btn btn-xs btn-danger-ghost"
+                      class="dd-btn dd-btn-xs dd-btn-danger"
                       data-testid={`drop-creator-cancel-${ed.serial}`}
                       disabled={!wallet || creatorActionBusy === ed.serial}
                       onclick={() => void handleCreatorCancelListing(ed)}
@@ -1749,15 +1763,18 @@
   .detail-root {
     display: flex;
     flex-direction: column;
-    gap: 1rem;
+    gap: 1.05rem;
+    min-width: 0;
+    color: #18181b;
   }
 
   .detail-nav {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 0.75rem;
+    gap: 0.7rem;
     flex-wrap: wrap;
+    min-width: 0;
   }
 
   .nav-actions,
@@ -1766,68 +1783,183 @@
     align-items: center;
     gap: 0.45rem;
     flex-wrap: wrap;
+    min-width: 0;
   }
 
-  .btn-sm {
-    min-height: 2rem;
-    padding: 0 0.72rem;
+  /* Sunny Pixel Studio badges */
+  .badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.2rem 0.6rem;
+    border-radius: 999px;
+    border: 2px solid #18181b;
+    font-size: 0.72rem;
+    font-weight: 700;
+    line-height: 1.2;
+    white-space: nowrap;
+  }
+
+  .badge-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: currentColor;
+    flex: none;
+  }
+
+  .badge-live {
+    background: #facc15;
+    color: #18181b;
+  }
+
+  .badge-allowlist,
+  .badge-zk {
+    background: #b026ff;
+    color: #ffffff;
+  }
+
+  .badge-upcoming {
+    background: #38bdf8;
+    color: #18181b;
+  }
+
+  .badge-completed {
+    background: #ffffff;
+    color: #18181b;
+  }
+
+  .badge-ended {
+    background: #ffe4e6;
+    color: #9f1239;
+  }
+
+  /* Sunny Pixel Studio buttons */
+  .dd-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.4rem;
+    min-height: 2.35rem;
+    padding: 0 0.95rem;
+    border-radius: 10px;
+    border: 2px solid #18181b;
+    font-size: 0.85rem;
+    font-weight: 700;
+    cursor: pointer;
+    box-shadow: 2px 2px 0 #18181b;
+    text-decoration: none;
+    transition: transform 110ms ease, box-shadow 110ms ease, background-color 120ms ease;
+    white-space: nowrap;
+  }
+
+  .dd-btn:hover:not(:disabled) {
+    transform: translate(-1px, -1px);
+    box-shadow: 3px 3px 0 #18181b;
+    text-decoration: none;
+  }
+
+  .dd-btn:active:not(:disabled) {
+    transform: translate(1px, 1px);
+    box-shadow: 1px 1px 0 #18181b;
+  }
+
+  .dd-btn:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+    box-shadow: none;
+  }
+
+  .dd-btn-sm {
+    min-height: 2.05rem;
+    padding: 0 0.78rem;
     font-size: 0.8rem;
   }
 
-  .btn-xs {
-    min-height: 1.65rem;
-    padding: 0 0.5rem;
+  .dd-btn-xs {
+    min-height: 1.72rem;
+    padding: 0 0.56rem;
     font-size: 0.72rem;
+    border-radius: 8px;
   }
 
-  .btn-danger-ghost {
-    background: transparent;
-    border-color: var(--err-border);
-    color: #fca5a5;
+  .dd-btn-primary {
+    background: #ff5a5f;
+    color: #ffffff;
   }
 
+  .dd-btn-primary:hover:not(:disabled) {
+    background: #e6484d;
+  }
+
+  .dd-btn-secondary {
+    background: #ffffff;
+    color: #18181b;
+  }
+
+  .dd-btn-secondary:hover:not(:disabled) {
+    background: #fff8e7;
+  }
+
+  .dd-btn-danger {
+    background: #fef2f2;
+    color: #991b1b;
+  }
+
+  .dd-btn-danger:hover:not(:disabled) {
+    background: #fee2e2;
+  }
+
+  /* Status banners */
   .status-bar {
-    padding: 0.55rem 0.8rem;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border);
-    background: var(--surface);
-    font-size: 0.82rem;
+    padding: 0.65rem 0.9rem;
+    border-radius: 12px;
+    border: 2px solid #18181b;
+    box-shadow: 2px 2px 0 #18181b;
+    background: #fff8e7;
+    font-size: 0.84rem;
+    font-weight: 600;
+    color: #18181b;
+    overflow-wrap: anywhere;
   }
 
   .status-bar.tone-ok {
-    border-color: var(--ok-border);
-    background: var(--ok-dim);
-    color: #86efac;
+    background: #dcfce7;
+    color: #14532d;
   }
 
   .status-bar.tone-warn {
-    border-color: var(--warn-border);
-    background: var(--warn-dim);
-    color: var(--accent-strong);
+    background: #fef9c3;
+    color: #713f12;
   }
 
   .status-bar.tone-err {
-    border-color: var(--err-border);
-    background: var(--err-dim);
-    color: #fca5a5;
+    background: #fef2f2;
+    color: #991b1b;
   }
 
+  /* Hero card */
   .hero-card {
     display: grid;
     grid-template-columns: minmax(220px, 320px) minmax(0, 1fr);
-    gap: 1.25rem;
-    padding: 1.2rem;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
+    gap: 1.35rem;
+    padding: 1.3rem;
+    background-color: #fff8e7;
+    background-image: radial-gradient(rgba(24, 24, 27, 0.08) 1px, transparent 1px);
+    background-size: 16px 16px;
+    border: 2px solid #18181b;
+    border-radius: 16px;
+    box-shadow: 3px 3px 0 #18181b;
+    min-width: 0;
   }
 
   .hero-media {
     aspect-ratio: 1 / 1;
-    border-radius: var(--radius-md);
-    border: 1px solid var(--border-strong);
+    border-radius: 14px;
+    border: 2px solid #18181b;
+    box-shadow: 3px 3px 0 #18181b;
     overflow: hidden;
-    background: var(--surface-inset);
+    background: #ffffff;
   }
 
   .hero-img {
@@ -1844,54 +1976,56 @@
     display: flex;
     align-items: center;
     justify-content: center;
+    background: #fffdf7;
   }
 
   .hero-copy {
     display: flex;
     flex-direction: column;
-    gap: 0.7rem;
+    gap: 0.72rem;
     min-width: 0;
   }
 
   .hero-badges {
     display: flex;
     align-items: center;
-    gap: 0.4rem;
+    gap: 0.42rem;
     flex-wrap: wrap;
-  }
-
-  .pill-info {
-    background: var(--info-dim);
-    border-color: var(--info-border);
-    color: #7dd3fc;
   }
 
   .hero-title {
     margin: 0;
-    font-size: 1.4rem;
-    font-weight: 660;
-    letter-spacing: -0.02em;
+    font-size: clamp(1.35rem, 2.5vw, 1.75rem);
+    font-weight: 800;
+    letter-spacing: -0.025em;
+    color: #18181b;
   }
 
   .hero-desc {
     margin: 0;
-    font-size: 0.88rem;
-    color: var(--text-muted);
+    font-size: 0.9rem;
+    color: #52525b;
     line-height: 1.5;
   }
 
   .hero-meta {
     display: flex;
-    gap: 0.8rem;
+    gap: 0.4rem 0.9rem;
     flex-wrap: wrap;
-    font-size: 0.74rem;
-    color: var(--text-subtle);
+    font-size: 0.75rem;
+    color: #52525b;
+    overflow-wrap: anywhere;
+  }
+
+  .hero-meta a {
+    color: #0284c7;
+    font-weight: 700;
   }
 
   .progress-block {
     display: flex;
     flex-direction: column;
-    gap: 0.28rem;
+    gap: 0.3rem;
   }
 
   .progress-meta,
@@ -1900,15 +2034,17 @@
     justify-content: space-between;
     gap: 0.6rem;
     flex-wrap: wrap;
-    font-size: 0.75rem;
-    color: var(--text-muted);
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: #18181b;
   }
 
   .progress-sub {
     justify-content: flex-start;
     gap: 0.25rem 0.75rem;
-    font-size: 0.7rem;
-    color: var(--text-subtle);
+    font-size: 0.72rem;
+    font-weight: 500;
+    color: #52525b;
   }
 
   .progress-sub span {
@@ -1917,28 +2053,28 @@
 
   .progress-track {
     position: relative;
-    height: 10px;
+    height: 12px;
     border-radius: 999px;
-    background: var(--surface-inset);
-    border: 1px solid var(--border);
+    background: #ffffff;
+    border: 2px solid #18181b;
     overflow: hidden;
   }
 
   .progress-minted {
     position: absolute;
     inset: 0 auto 0 0;
-    background: rgba(56, 189, 248, 0.25);
+    background: #bae6fd;
   }
 
   .progress-sold {
     position: absolute;
     inset: 0 auto 0 0;
-    background: var(--accent);
+    background: #ff5a5f;
     border-radius: 999px;
   }
 
   .progress-sold.done {
-    background: var(--ok);
+    background: #0284c7;
   }
 
   .countdown-box {
@@ -1946,26 +2082,28 @@
     align-items: center;
     justify-content: space-between;
     gap: 0.75rem;
-    padding: 0.5rem 0.75rem;
-    border-radius: var(--radius-sm);
-    background: var(--surface-elevated);
-    border: 1px solid var(--accent-border);
+    padding: 0.52rem 0.8rem;
+    border-radius: 10px;
+    background: #e0f2fe;
+    border: 2px solid #18181b;
     font-size: 0.84rem;
+    font-weight: 600;
+    color: #18181b;
   }
 
   .countdown-box strong {
-    color: var(--accent-strong);
+    color: #0369a1;
   }
 
   .cost-card {
     display: flex;
     flex-direction: column;
-    gap: 0.3rem;
-    padding: 0.65rem 0.8rem;
-    border-radius: var(--radius-sm);
-    background: var(--surface-inset);
-    border: 1px solid var(--border);
-    font-size: 0.8rem;
+    gap: 0.34rem;
+    padding: 0.72rem 0.85rem;
+    border-radius: 10px;
+    background: #ffffff;
+    border: 2px solid #18181b;
+    font-size: 0.81rem;
   }
 
   .cost-row {
@@ -1974,19 +2112,21 @@
     align-items: baseline;
     justify-content: space-between;
     gap: 0.2rem 0.75rem;
-    color: var(--text-muted);
+    color: #52525b;
   }
 
   .cost-row .mono {
     white-space: nowrap;
     margin-left: auto;
+    color: #18181b;
+    font-weight: 600;
   }
 
   .cost-row.total {
-    padding-top: 0.3rem;
-    border-top: 1px solid var(--border);
-    color: var(--text);
-    font-weight: 600;
+    padding-top: 0.36rem;
+    border-top: 2px dashed #d4d4d8;
+    color: #18181b;
+    font-weight: 800;
   }
 
   .hero-cta-row {
@@ -1998,37 +2138,41 @@
   }
 
   .soft-cap-note {
-    font-size: 0.74rem;
-    color: var(--text-subtle);
+    font-size: 0.75rem;
+    color: #52525b;
   }
 
   .enforcement-note {
     margin: 0;
-    font-size: 0.74rem;
-    color: var(--text-subtle);
-    line-height: 1.42;
+    font-size: 0.75rem;
+    color: #52525b;
+    line-height: 1.45;
   }
 
+  /* Two-column layout */
   .two-col {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 1rem;
+    gap: 1.05rem;
+    min-width: 0;
   }
 
   .panel-card {
     display: flex;
     flex-direction: column;
-    gap: 0.8rem;
-    padding: 1.1rem;
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-lg);
+    gap: 0.82rem;
+    padding: 1.15rem;
+    background: #ffffff;
+    border: 2px solid #18181b;
+    border-radius: 16px;
+    box-shadow: 3px 3px 0 #18181b;
+    min-width: 0;
   }
 
   .error-panel {
-    border-color: var(--err-border);
-    background: var(--err-dim);
-    color: #fca5a5;
+    background: #fef2f2;
+    color: #991b1b;
+    font-weight: 600;
   }
 
   .panel-head {
@@ -2037,25 +2181,27 @@
     justify-content: space-between;
     gap: 0.75rem;
     flex-wrap: wrap;
+    min-width: 0;
   }
 
   .panel-title {
     margin: 0;
-    font-size: 0.98rem;
-    font-weight: 620;
+    font-size: 1.02rem;
+    font-weight: 800;
+    color: #18181b;
   }
 
   .panel-sub {
-    margin: 0.15rem 0 0;
-    font-size: 0.8rem;
-    color: var(--text-muted);
+    margin: 0.16rem 0 0;
+    font-size: 0.82rem;
+    color: #52525b;
   }
 
   .wallet-fields,
   .checkout-fields {
     display: flex;
     flex-direction: column;
-    gap: 0.55rem;
+    gap: 0.58rem;
   }
 
   .field-row {
@@ -2068,58 +2214,70 @@
     display: flex;
     flex-direction: column;
     gap: 0.25rem;
-    font-size: 0.76rem;
-    color: var(--text-muted);
+    font-size: 0.78rem;
+    font-weight: 700;
+    color: #18181b;
+    min-width: 0;
   }
 
   .field-input {
     width: 100%;
-    min-height: 2.05rem;
-    padding: 0.35rem 0.6rem;
-    border-radius: var(--radius-sm);
-    border: 1px solid var(--border-strong);
-    background: var(--surface-inset);
-    color: var(--text);
-    font-size: 0.82rem;
+    min-height: 2.15rem;
+    padding: 0.35rem 0.65rem;
+    border-radius: 10px;
+    border: 2px solid #18181b;
+    background: #fffdf7;
+    color: #18181b;
+    font-size: 0.83rem;
+    font-weight: 500;
+    min-width: 0;
+  }
+
+  .field-input::placeholder {
+    color: #52525b;
   }
 
   .tiny-select {
     width: auto;
-    min-height: 2rem;
+    min-height: 2.05rem;
   }
 
   .tiny-input {
-    width: 90px;
-    min-height: 1.9rem;
+    width: 92px;
+    min-height: 1.95rem;
   }
 
   .inline-offset {
     display: inline-flex;
     align-items: center;
     gap: 0.4rem;
-    font-size: 0.74rem;
-    color: var(--text-muted);
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: #52525b;
   }
 
   .inline-err {
     margin: 0;
-    font-size: 0.78rem;
-    color: #fca5a5;
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: #991b1b;
   }
 
   .addr-pill {
-    padding: 0.38rem 0.58rem;
-    border-radius: var(--radius-sm);
-    background: var(--surface-inset);
-    border: 1px solid var(--border);
-    font-size: 0.72rem;
-    color: var(--text);
+    padding: 0.42rem 0.65rem;
+    border-radius: 10px;
+    background: #fff8e7;
+    border: 2px solid #18181b;
+    font-size: 0.73rem;
+    font-weight: 600;
+    color: #18181b;
     word-break: break-all;
   }
 
   .divider {
-    height: 1px;
-    background: var(--border);
+    height: 2px;
+    background: #f4f4f5;
+    border-radius: 999px;
   }
 
   .selected-row,
@@ -2128,26 +2286,29 @@
     align-items: center;
     justify-content: space-between;
     gap: 0.5rem;
-    font-size: 0.8rem;
+    font-size: 0.84rem;
+    color: #18181b;
   }
 
   .reserve-note {
     margin: 0;
-    font-size: 0.72rem;
-    color: var(--accent-strong);
+    font-size: 0.74rem;
+    font-weight: 600;
+    color: #0369a1;
   }
 
   .progress-log {
     margin: 0;
-    padding: 0.55rem 0.75rem 0.55rem 1.45rem;
-    border-radius: var(--radius-sm);
-    background: var(--surface-inset);
-    border: 1px solid var(--border);
-    font-size: 0.72rem;
-    color: var(--text-muted);
+    padding: 0.6rem 0.75rem 0.6rem 1.45rem;
+    border-radius: 10px;
+    background: #fff8e7;
+    border: 2px solid #18181b;
+    font-size: 0.73rem;
+    color: #18181b;
     display: flex;
     flex-direction: column;
     gap: 0.25rem;
+    overflow-wrap: anywhere;
   }
 
   .elig-row,
@@ -2156,6 +2317,7 @@
     gap: 0.5rem;
     align-items: center;
     flex-wrap: wrap;
+    min-width: 0;
   }
 
   .elig-row .field-input,
@@ -2169,14 +2331,15 @@
   }
 
   .err-inline {
-    color: #fca5a5;
+    color: #991b1b;
+    font-weight: 700;
   }
 
   .elig-card {
-    padding: 0.7rem;
-    border-radius: var(--radius-sm);
-    background: var(--surface-inset);
-    border: 1px solid var(--border);
+    padding: 0.75rem;
+    border-radius: 12px;
+    background: #fff8e7;
+    border: 2px solid #18181b;
     display: flex;
     flex-direction: column;
     gap: 0.5rem;
@@ -2199,21 +2362,25 @@
     display: flex;
     justify-content: space-between;
     gap: 0.5rem;
-    font-size: 0.78rem;
+    font-size: 0.8rem;
   }
 
   .kv-row dt {
-    color: var(--text-muted);
+    color: #52525b;
+    font-weight: 600;
   }
 
   .kv-row dd {
     margin: 0;
+    color: #18181b;
+    font-weight: 700;
   }
 
   .elig-reason {
     margin: 0;
-    font-size: 0.75rem;
-    color: var(--accent-strong);
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: #713f12;
   }
 
   .activity-list {
@@ -2222,47 +2389,52 @@
     list-style: none;
     display: flex;
     flex-direction: column;
-    gap: 0.35rem;
+    gap: 0.38rem;
   }
 
   .activity-row {
     display: flex;
     align-items: center;
-    gap: 0.5rem;
-    font-size: 0.76rem;
-    color: var(--text-muted);
-    padding: 0.35rem 0.5rem;
-    border-radius: 4px;
-    background: var(--surface-inset);
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    font-size: 0.78rem;
+    color: #52525b;
+    padding: 0.4rem 0.6rem;
+    border-radius: 8px;
+    background: #fff8e7;
+    border: 1.5px solid #18181b;
   }
 
   .activity-type {
     text-transform: capitalize;
-    color: var(--text);
+    font-weight: 700;
+    color: #18181b;
   }
 
   .accent {
-    color: var(--accent-strong);
+    color: #0369a1;
+    font-weight: 700;
   }
 
   .activity-time {
     margin-left: auto;
-    font-size: 0.7rem;
-    color: var(--text-subtle);
+    font-size: 0.71rem;
+    color: #52525b;
   }
 
   .manager-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
-    gap: 0.6rem;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 190px), 1fr));
+    gap: 0.65rem;
   }
 
   .checkbox-field {
     display: flex;
     align-items: center;
     gap: 0.45rem;
-    font-size: 0.8rem;
-    color: var(--text-muted);
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: #18181b;
   }
 
   .allowlist-editor {
@@ -2275,14 +2447,15 @@
     resize: vertical;
   }
 
+  /* Trait filters */
   .trait-filters {
     display: flex;
     flex-direction: column;
-    gap: 0.55rem;
-    padding: 0.7rem;
-    border-radius: var(--radius-sm);
-    background: var(--surface-inset);
-    border: 1px solid var(--border);
+    gap: 0.58rem;
+    padding: 0.78rem;
+    border-radius: 12px;
+    background: #fff8e7;
+    border: 2px solid #18181b;
   }
 
   .trait-group {
@@ -2293,66 +2466,81 @@
   }
 
   .trait-type {
-    font-size: 0.72rem;
-    font-weight: 600;
-    color: var(--text-subtle);
-    min-width: 96px;
+    font-size: 0.74rem;
+    font-weight: 800;
+    color: #18181b;
+    min-width: 92px;
   }
 
   .trait-chips {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.3rem;
+    gap: 0.34rem;
   }
 
   .trait-chip {
     display: inline-flex;
     align-items: center;
-    gap: 0.3rem;
-    padding: 0.18rem 0.5rem;
-    border-radius: 4px;
-    border: 1px solid var(--border);
-    background: var(--surface-elevated);
-    color: var(--text-muted);
-    font-size: 0.72rem;
+    gap: 0.32rem;
+    padding: 0.22rem 0.55rem;
+    border-radius: 8px;
+    border: 1.5px solid #18181b;
+    background: #ffffff;
+    color: #18181b;
+    font-size: 0.73rem;
+    font-weight: 600;
     cursor: pointer;
+    transition: background-color 110ms ease;
+  }
+
+  .trait-chip:hover {
+    background: #e0f2fe;
   }
 
   .trait-chip.active {
-    border-color: var(--accent);
-    background: var(--accent-dim);
-    color: var(--accent-strong);
+    background: #38bdf8;
+    color: #18181b;
+    box-shadow: 2px 2px 0 #18181b;
   }
 
   .chip-pct {
-    opacity: 0.75;
+    color: #52525b;
+    font-weight: 600;
   }
 
+  .trait-chip.active .chip-pct {
+    color: #18181b;
+  }
+
+  /* Editions grid */
   .editions-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(min(100%, 195px), 1fr));
-    gap: 0.75rem;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 185px), 1fr));
+    gap: 0.82rem;
+    min-width: 0;
   }
 
   .edition-card {
     display: flex;
     flex-direction: column;
-    background: var(--surface-elevated);
-    border: 1px solid var(--border);
-    border-radius: var(--radius-md);
+    min-width: 0;
+    background: #ffffff;
+    border: 2px solid #18181b;
+    border-radius: 14px;
+    box-shadow: 2px 2px 0 #18181b;
     overflow: hidden;
   }
 
   .edition-card.selected {
-    border-color: var(--accent);
-    box-shadow: 0 0 0 1px var(--accent);
+    border-color: #0284c7;
+    box-shadow: 0 0 0 2px #38bdf8, 3px 3px 0 #18181b;
   }
 
   .edition-media {
     position: relative;
     aspect-ratio: 1 / 1;
-    background: var(--surface-inset);
-    border-bottom: 1px solid var(--border);
+    background: #fff8e7;
+    border-bottom: 2px solid #18181b;
   }
 
   .edition-media img {
@@ -2369,36 +2557,40 @@
     display: flex;
     align-items: center;
     justify-content: center;
-    color: var(--text-subtle);
+    color: #52525b;
+    font-weight: 700;
   }
 
   .serial-badge,
   .rank-badge {
     position: absolute;
-    top: 0.4rem;
-    padding: 0.12rem 0.38rem;
-    border-radius: 4px;
-    background: rgba(11, 13, 16, 0.84);
-    border: 1px solid var(--border-strong);
+    top: 0.42rem;
+    padding: 0.12rem 0.42rem;
+    border-radius: 6px;
+    border: 1.5px solid #18181b;
     font-size: 0.68rem;
+    font-weight: 700;
   }
 
   .serial-badge {
-    left: 0.4rem;
-    color: var(--text);
+    left: 0.42rem;
+    background: #ffffff;
+    color: #18181b;
   }
 
   .rank-badge {
-    right: 0.4rem;
-    color: var(--accent-strong);
+    right: 0.42rem;
+    background: #facc15;
+    color: #18181b;
   }
 
   .edition-body {
-    padding: 0.62rem;
+    padding: 0.68rem;
     display: flex;
     flex-direction: column;
-    gap: 0.4rem;
+    gap: 0.42rem;
     flex: 1;
+    min-width: 0;
   }
 
   .edition-head {
@@ -2406,11 +2598,13 @@
     align-items: center;
     justify-content: space-between;
     gap: 0.35rem;
+    min-width: 0;
   }
 
   .edition-name {
-    font-size: 0.8rem;
-    font-weight: 600;
+    font-size: 0.82rem;
+    font-weight: 800;
+    color: #18181b;
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -2419,28 +2613,29 @@
   .ed-traits {
     display: flex;
     flex-wrap: wrap;
-    gap: 0.2rem;
+    gap: 0.24rem;
   }
 
   .ed-trait-tag {
-    padding: 0.08rem 0.34rem;
-    border-radius: 3px;
-    background: var(--surface-inset);
-    border: 1px solid var(--border);
+    padding: 0.1rem 0.38rem;
+    border-radius: 5px;
+    background: #fff8e7;
+    border: 1px solid #18181b;
     font-size: 0.66rem;
-    color: var(--text-muted);
+    font-weight: 600;
+    color: #18181b;
   }
 
   .edition-price {
-    font-size: 0.78rem;
-    color: var(--accent-strong);
-    font-weight: 600;
+    font-size: 0.8rem;
+    color: #18181b;
+    font-weight: 700;
   }
 
   .edition-actions {
     margin-top: auto;
     display: flex;
-    gap: 0.3rem;
+    gap: 0.32rem;
     flex-wrap: wrap;
   }
 
@@ -2452,6 +2647,24 @@
 
     .hero-media {
       max-width: 320px;
+      width: 100%;
+    }
+  }
+
+  @media (max-width: 560px) {
+    .hero-card,
+    .panel-card {
+      padding: 0.95rem;
+    }
+
+    .field-row {
+      grid-template-columns: 1fr;
+    }
+
+    .elig-row,
+    .token-row {
+      flex-direction: column;
+      align-items: stretch;
     }
   }
 </style>
