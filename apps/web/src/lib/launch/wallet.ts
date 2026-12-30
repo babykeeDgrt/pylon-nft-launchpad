@@ -57,7 +57,9 @@ export function parseNoidToMicronoid(raw: string): string {
   const total = whole * MICRONOID_PER_NOID + frac;
 
   if (total <= 0n) {
-    throw new Error("Amount must be greater than 0 NOID.");
+    throw new Error(
+      "Amount must be greater than 0 NOID (parano1d v2.1.0 minimum listing price is 0.000001 NOID).",
+    );
   }
   if (total > MAX_U64) {
     throw new Error("Amount exceeds maximum u64 micronoid value.");

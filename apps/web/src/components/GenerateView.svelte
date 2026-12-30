@@ -1459,7 +1459,7 @@
 
   .weights-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(290px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 260px), 1fr));
     gap: 0.8rem;
   }
 
@@ -1873,6 +1873,16 @@
 
     .cannot-pair {
       display: none;
+    }
+  }
+
+  @media (max-width: 640px) {
+    .field-grid {
+      grid-template-columns: 1fr;
+    }
+
+    .weight-row {
+      grid-template-columns: minmax(0, 1fr) 3.6rem minmax(40px, 0.8fr) 3.3rem;
     }
   }
 </style>

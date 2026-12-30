@@ -4,6 +4,7 @@ import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { createApp } from "../../apps/server/dist/app.js";
 import type { ServerConfig } from "../../apps/server/dist/config.js";
+import type { DropsStore } from "../../apps/server/dist/drops-store.js";
 
 const WEB_DIST_DIR = path.resolve(process.cwd(), "apps/web/dist");
 
@@ -27,8 +28,14 @@ export interface E2eAppServer {
   close: () => Promise<void>;
 }
 
-export async function startE2eAppServer(config: ServerConfig): Promise<E2eAppServer> {
-  const honoApp = createApp({ config });
+export async function startE2eAppServer(
+  config: ServerConfig,
+  options?: { dropsStore?: DropsStore },
+): Promise<E2eAppServer> {
+  const honoApp = createApp({
+    config,
+    ...(options?.dropsStore ? { dropsStore: options.dropsStore } : {}),
+  });
   const apiRequests: Array<{ method: string; url: string; rawBody: string }> = [];
   const apiResponses: Array<{ url: string; status: number; rawBody: string }> = [];
 

@@ -1,14 +1,18 @@
 <script lang="ts">
   import { onDestroy, onMount } from "svelte";
   import {
+    formatLaunchpadHash,
     MAX_IMAGE_BYTES,
     MAX_MANIFEST_BYTES,
     NOIDIUM_NFTS_URL,
     PARANO1D_PROTOCOL_VERSION,
+    parseLaunchpadHash,
     type HealthResponse,
     type StudioProject,
   } from "@pylon-launchpad/shared";
   import type { SdkInfo } from "parano1d-prover-wasm";
+  import DropDetailView from "./components/DropDetailView.svelte";
+  import DropsView from "./components/DropsView.svelte";
   import GenerateView from "./components/GenerateView.svelte";
   import LaunchView from "./components/LaunchView.svelte";
   import StudioView from "./components/StudioView.svelte";
@@ -20,7 +24,7 @@
     type StudioLayerVisibility,
   } from "./lib/studio";
 
-  type StageId = "studio" | "generate" | "launch";
+  type StageId = "studio" | "generate" | "launch" | "drops";
 
   interface StageDef {
     id: StageId;
@@ -36,9 +40,11 @@
     { id: "studio", index: "1", label: "Studio" },
     { id: "generate", index: "2", label: "Generate" },
     { id: "launch", index: "3", label: "Launch" },
+    { id: "drops", index: "4", label: "Drops" },
   ];
 
   let activeStage = $state<StageId>("studio");
+  let selectedDropCollectionId = $state<string | null>(null);
   let tabElements: Partial<Record<StageId, HTMLButtonElement | null>> = {};
 
   // Shared Studio project state hoisted for Phases 2 (Generate) and 3 (Launch).
@@ -118,11 +124,32 @@
     prover = { status: "idle" };
   }
 
-  function selectStage(stageId: StageId, focusTab = false): void {
+  function applyHashRoute(hash: string): void {
+    const parsed = parseLaunchpadHash(hash);
+    activeStage = parsed.stage;
+    selectedDropCollectionId = parsed.stage === "drops" ? (parsed.collectionId ?? null) : null;
+  }
+
+  function updateHash(stage: StageId, collectionId: string | null = null): void {
+    const nextHash = formatLaunchpadHash(
+      stage === "drops" && collectionId ? { stage: "drops", collectionId } : { stage },
+    );
+    if (typeof window !== "undefined" && window.location.hash !== nextHash) {
+      window.location.hash = nextHash;
+    }
+  }
+
+  function selectStage(stageId: StageId, focusTab = false, collectionId: string | null = null): void {
     activeStage = stageId;
+    selectedDropCollectionId = stageId === "drops" ? collectionId : null;
+    updateHash(stageId, selectedDropCollectionId);
     if (focusTab) {
       tabElements[stageId]?.focus();
     }
+  }
+
+  function selectDrop(collectionId: string): void {
+    selectStage("drops", false, collectionId.toLowerCase());
   }
 
   function handleTabKeydown(event: KeyboardEvent, index: number): void {
@@ -147,7 +174,15 @@
   }
 
   onMount(() => {
+    if (typeof window !== "undefined" && window.location.hash) {
+      applyHashRoute(window.location.hash);
+    }
+    const onHashChange = () => applyHashRoute(window.location.hash);
+    window.addEventListener("hashchange", onHashChange);
     void loadHealth();
+    return () => {
+      window.removeEventListener("hashchange", onHashChange);
+    };
   });
 
   onDestroy(() => {
@@ -240,13 +275,27 @@
               bind:assetPack
               onProceedToLaunch={() => selectStage("launch", true)}
             />
-          {:else}
+          {:else if stage.id === "launch"}
             <LaunchView
               {assetPack}
               onGoToGenerate={() => selectStage("generate", true)}
               onRestoreAssetPack={(restored) => {
                 assetPack = restored;
               }}
+            />
+          {:else if selectedDropCollectionId}
+            {#key selectedDropCollectionId}
+              <DropDetailView
+                collectionId={selectedDropCollectionId}
+                active={activeStage === "drops"}
+                onBack={() => selectStage("drops", false, null)}
+              />
+            {/key}
+          {:else}
+            <DropsView
+              active={activeStage === "drops"}
+              dropsConfigured={health.status === "ready" ? health.data.dropsConfigured : undefined}
+              onSelectDrop={selectDrop}
             />
           {/if}
         </div>
@@ -763,6 +812,19 @@
 
     .limits-strip {
       grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+  }
+
+  @media (max-width: 560px) {
+    .tablist {
+      flex-wrap: wrap;
+      overflow-x: visible;
+      gap: 0.15rem;
+    }
+
+    .tab-btn {
+      padding: 0.6rem 0.7rem;
+      font-size: 0.84rem;
     }
   }
 </style>

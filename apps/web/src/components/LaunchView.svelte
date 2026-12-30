@@ -2,16 +2,32 @@
   import { onDestroy, onMount } from "svelte";
   import {
     NFT_BATCH_LIMIT,
+    NFT_FEE_CREDIT_MICRONOID,
     NOIDIUM_NFTS_URL,
     PARANO1D_PROTOCOL_VERSION,
+    formatNoidCompact,
+    parseAllowlistText,
+    formatLaunchpadHash,
+    validateDropConfig,
     type ClassifiedRpcError,
+    type DropAttribute,
+    type DropListingStrategy,
+    type RegisterDropEditionInput,
+    type RegisterDropPayload,
   } from "@pylon-launchpad/shared";
   import {
     callRpcOrThrow,
     getMediaImageUrl,
     getMediaMetadataUrl,
     publishMedia,
+    registerDrop,
   } from "../lib/api";
+  import {
+    datetimeLocalUtcToIso,
+    formatDropPriceLabel,
+    getDropCostSummary,
+    setCreatorToken,
+  } from "../lib/drops";
   import type { GeneratedAssetPack } from "../lib/generator";
   import {
     buildLaunchQueueSteps,
@@ -81,6 +97,37 @@
   let listPriceNoid = $state("1.0");
   let listExpiryOffset = $state(20_000);
   let listSelection = $state<"all" | "first">("first");
+
+  // Launchpad Drops publishing settings (disabled by default to preserve existing flow)
+  let dropsEnabled = $state(false);
+  let dropsPriceNoid = $state("1.0");
+  let dropsStartAtLocal = $state("");
+  let dropsEndAtLocal = $state("");
+  let dropsStartHeight = $state<string | number | null>("");
+  let dropsEndHeight = $state<string | number | null>("");
+  let dropsMaxPerAddress = $state<string | number | null>("");
+  let dropsMaxPerTx = $state<string | number | null>("");
+  let dropsAllowlistEnabled = $state(false);
+  let dropsAllowlistStartAtLocal = $state("");
+  let dropsAllowlistPriceNoid = $state("");
+  let dropsAllowlistText = $state("");
+  let dropsListingStrategy = $state<DropListingStrategy>("list_now");
+  let dropsPublishState = $state<"idle" | "publishing" | "published" | "failed">("idle");
+  let dropsPublishError = $state<string | null>(null);
+  let dropsRegisteredId = $state<string | null>(null);
+  let dropsCreatorAddress = $state<string | null>(null);
+
+  let dropsAllowlistPreview = $derived(parseAllowlistText(dropsAllowlistText));
+  let dropsParsedPriceMicronoid = $derived.by(() => {
+    try {
+      return parseNoidToMicronoid(dropsPriceNoid);
+    } catch {
+      return null;
+    }
+  });
+  let dropsCostPreview = $derived(
+    dropsParsedPriceMicronoid ? getDropCostSummary(dropsParsedPriceMicronoid, 1) : null,
+  );
 
   let queueSteps = $state<QueueStep[]>([]);
   let receipts = $state<SavedReceiptRecord[]>([]);
@@ -551,14 +598,187 @@
 
   function validateAndBuildListingOptions(): ListingOptions | undefined {
     if (!listEnabled) return undefined;
-    parseNoidToMicronoid(listPriceNoid);
+    if (dropsEnabled && dropsListingStrategy === "list_when_live") {
+      return undefined;
+    }
+    const priceSource = dropsEnabled ? dropsPriceNoid : listPriceNoid;
+    parseNoidToMicronoid(priceSource);
     const offset = Math.max(1, Math.floor(Number(listExpiryOffset) || 20_000));
     return {
       enabled: true,
-      priceNoid: listPriceNoid.trim(),
+      priceNoid: priceSource.trim(),
       expiryOffsetBlocks: offset,
       editions: listSelection,
     };
+  }
+
+  function applyFreeMintPreset(): void {
+    dropsPriceNoid = "0.000001";
+    listPriceNoid = "0.000001";
+  }
+
+  function buildValidatedDropPayloadInput(): {
+    payloadBase: Omit<
+      RegisterDropPayload,
+      | "collectionId"
+      | "creatorAddress"
+      | "name"
+      | "collectionMetadataHash"
+      | "totalSupply"
+      | "mintedCount"
+      | "proofReceiptHex"
+      | "editions"
+    >;
+  } {
+    let mintPriceMicronoid: string;
+    const rawPriceTrimmed = dropsPriceNoid.trim();
+    if (rawPriceTrimmed === "0" || rawPriceTrimmed === "0.0" || rawPriceTrimmed === "0.000000") {
+      mintPriceMicronoid = "0";
+    } else {
+      mintPriceMicronoid = parseNoidToMicronoid(rawPriceTrimmed);
+    }
+
+    let allowlistPriceMicronoid: string | null = null;
+    if (dropsAllowlistEnabled && dropsAllowlistPriceNoid.trim() !== "") {
+      const alTrim = dropsAllowlistPriceNoid.trim();
+      allowlistPriceMicronoid =
+        alTrim === "0" || alTrim === "0.0" ? "0" : parseNoidToMicronoid(alTrim);
+    }
+
+    const startAt = datetimeLocalUtcToIso(dropsStartAtLocal);
+    const endAt = datetimeLocalUtcToIso(dropsEndAtLocal);
+    const allowlistStartAt = dropsAllowlistEnabled
+      ? datetimeLocalUtcToIso(dropsAllowlistStartAtLocal)
+      : null;
+
+    if (dropsStartAtLocal.trim() && !startAt) {
+      throw new Error("Start Time (UTC) is not a valid date/time.");
+    }
+    if (dropsEndAtLocal.trim() && !endAt) {
+      throw new Error("End Time (UTC) is not a valid date/time.");
+    }
+    if (dropsAllowlistEnabled && dropsAllowlistStartAtLocal.trim() && !allowlistStartAt) {
+      throw new Error("Allowlist Start Time (UTC) is not a valid date/time.");
+    }
+
+    const optText = (val: string | number | null | undefined): string | null => {
+      if (val === null || val === undefined) return null;
+      const s = String(val).trim();
+      return s === "" ? null : s;
+    };
+
+    const validated = validateDropConfig({
+      mintPriceMicronoid,
+      maxPerAddress: optText(dropsMaxPerAddress),
+      maxPerTx: optText(dropsMaxPerTx),
+      startAt,
+      endAt,
+      startHeight: optText(dropsStartHeight),
+      endHeight: optText(dropsEndHeight),
+      allowlistEnabled: dropsAllowlistEnabled,
+      allowlistStartAt,
+      allowlistPriceMicronoid,
+      listingStrategy: dropsListingStrategy,
+    });
+    if (!validated.ok) {
+      throw new Error(validated.error);
+    }
+
+    const allowlistParsed = parseAllowlistText(dropsAllowlistText);
+    if (dropsAllowlistEnabled && allowlistParsed.invalidLines.length > 0) {
+      const first = allowlistParsed.invalidLines[0]!;
+      throw new Error(`Invalid allowlist line ${first.line}: ${first.error}`);
+    }
+
+    return {
+      payloadBase: {
+        ...validated.value,
+        allowlist:
+          dropsAllowlistEnabled && allowlistParsed.entries.length > 0
+            ? allowlistParsed.entries
+            : undefined,
+      },
+    };
+  }
+
+  async function publishDropToRegistry(params: {
+    collectionId: string;
+    creatorAddress: string;
+    steps: QueueStep[];
+    savedReceipts: SavedReceiptRecord[];
+  }): Promise<void> {
+    if (!assetPack || !collectionMetadataHash) return;
+    dropsPublishState = "publishing";
+    dropsPublishError = null;
+    try {
+      const { payloadBase } = buildValidatedDropPayloadInput();
+      const createStep = params.steps.find((s) => s.kind === "create_collection");
+      const createReceipt =
+        (createStep?.txid
+          ? params.savedReceipts.find((r) => r.txid === createStep.txid)
+          : undefined) ?? params.savedReceipts[0];
+      if (!createReceipt?.receiptHex) {
+        throw new Error("Confirmed create_collection receipt is required to publish drop.");
+      }
+
+      const listedStepBySerial = new Map<number, QueueStep>();
+      for (const s of params.steps) {
+        if (s.kind === "list_nft" && s.status === "confirmed" && s.serials?.[0]) {
+          listedStepBySerial.set(s.serials[0], s);
+        }
+      }
+
+      const mintedCount = params.steps
+        .filter((s) => s.kind === "mint_nfts" && s.status === "confirmed")
+        .reduce((sum, s) => sum + (s.serials?.length ?? s.metadataHashes?.length ?? 0), 0);
+
+      const editions: RegisterDropEditionInput[] = assetPack.editions.map((ed) => {
+        const attrs: DropAttribute[] = Object.entries(ed.traitSelection ?? {}).map(
+          ([trait_type, value]) => ({ trait_type, value }),
+        );
+        const listStep = listedStepBySerial.get(ed.edition);
+        return {
+          serial: ed.edition,
+          name: ed.name,
+          metadataHash: ed.metadataHash,
+          imageHash: ed.imageHash,
+          attributes: attrs,
+          status: listStep ? "listed" : "unlisted",
+          askMicronoid: listStep?.askMicronoid ?? null,
+          listingExpiryHeight: listStep?.expiryHeight ?? null,
+          listedTxid: listStep?.txid ?? null,
+        };
+      });
+
+      const payload: RegisterDropPayload = {
+        ...payloadBase,
+        collectionId: params.collectionId,
+        creatorAddress: params.creatorAddress,
+        name: assetPack.summary.collection.name,
+        description: assetPack.summary.collection.description ?? null,
+        website: assetPack.summary.collection.website ?? null,
+        coverImageHash:
+          assetPack.collectionManifest?.image?.hash ??
+          assetPack.editions[0]?.imageHash ??
+          null,
+        collectionMetadataHash,
+        totalSupply: assetPack.editions.length,
+        mintedCount: mintedCount || assetPack.editions.length,
+        proofReceiptHex: createReceipt.receiptHex,
+        published: true,
+        editions,
+      };
+
+      const res = await registerDrop(payload);
+      // Stores ONLY the server-issued creator management token — never wallet secrets!
+      setCreatorToken(params.collectionId, res.creatorToken);
+      dropsRegisteredId = res.drop.collectionId;
+      dropsPublishState = "published";
+    } catch (err: unknown) {
+      dropsPublishState = "failed";
+      dropsPublishError =
+        err instanceof Error ? err.message : "Failed to register drop on /api/drops.";
+    }
   }
 
   async function callPublishMedia(
@@ -614,6 +834,9 @@
           return;
         }
         const listing = validateAndBuildListingOptions();
+        if (dropsEnabled) {
+          buildValidatedDropPayloadInput();
+        }
         const clampedBatch = Math.max(
           1,
           Math.min(NFT_BATCH_LIMIT, Math.floor(Number(batchSize) || NFT_BATCH_LIMIT)),
@@ -623,6 +846,10 @@
         activeSessionId = `session-${Date.now()}`;
         receipts = [];
         publishQueue = [];
+        dropsPublishState = "idle";
+        dropsPublishError = null;
+        dropsRegisteredId = null;
+        dropsCreatorAddress = wallet.address;
         stepsToRun = buildLaunchQueueSteps({
           collectionName: assetPack.summary.collection.name,
           collectionMetadataHash: colMetaHash,
@@ -679,6 +906,15 @@
       publishQueue = result.publishQueue.map((p) => ({ ...p }));
       if (result.collectionId) {
         capturedCollectionId = result.collectionId;
+      }
+
+      if (result.ok && dropsEnabled && result.collectionId) {
+        await publishDropToRegistry({
+          collectionId: result.collectionId,
+          creatorAddress: dropsCreatorAddress ?? wallet.address,
+          steps: result.steps,
+          savedReceipts: result.receipts,
+        });
       }
 
       if (!result.ok) {
@@ -1195,6 +1431,216 @@
       {/if}
     </div>
 
+    <!-- Optional Launchpad Drops Directory & Schedule Settings -->
+    <div class="drops-config-box">
+      <label class="checkbox-field drops-toggle-row">
+        <input
+          type="checkbox"
+          bind:checked={dropsEnabled}
+          data-testid="launch-drops-enabled"
+          disabled={isLaunching}
+        />
+        <span>Publish to Launchpad Drops (non-custodial schedule, caps &amp; allowlist)</span>
+      </label>
+
+      {#if dropsEnabled}
+        <div class="drops-grid">
+          <div class="field">
+            <span>Drop Price (NOID)</span>
+            <div class="price-input-row">
+              <input
+                type="text"
+                class="field-input mono"
+                bind:value={dropsPriceNoid}
+                placeholder="1.0"
+                data-testid="launch-drops-price"
+                disabled={isLaunching}
+              />
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                data-testid="launch-drops-free-mint-btn"
+                disabled={isLaunching}
+                onclick={applyFreeMintPreset}
+              >
+                Free Mint (0.000001 min)
+              </button>
+            </div>
+            <span class="field-hint">
+              parano1d v2.1.0 rejects 0 NOID listings. Minimum ask is 0.000001 NOID (1 micronoid);
+              buyers also pay <strong>+{formatNoidCompact(NFT_FEE_CREDIT_MICRONOID)} NOID</strong>
+              fee credit to seller + tx fee.
+            </span>
+            {#if dropsCostPreview}
+              <span class="field-hint mono" data-testid="launch-drops-cost-preview">
+                {formatDropPriceLabel(dropsCostPreview.askMicronoid)} +
+                {formatNoidCompact(dropsCostPreview.feeCreditMicronoid)} NOID fee credit =
+                <strong>{formatNoidCompact(dropsCostPreview.grandTotalMicronoid)} NOID</strong> / NFT
+              </span>
+            {/if}
+          </div>
+
+          <label class="field">
+            <span>Listing Strategy</span>
+            <select
+              class="field-input"
+              bind:value={dropsListingStrategy}
+              data-testid="launch-drops-listing-strategy"
+              disabled={isLaunching}
+            >
+              <option value="list_now">List now (UI-gated until live)</option>
+              <option value="list_when_live">List when live (strict; list later in Manager)</option>
+            </select>
+            <span class="field-hint">
+              {dropsListingStrategy === "list_now"
+                ? "Initial listings are created immediately after mint and gated in the Launchpad UI until start time."
+                : "Editions stay unlisted after mint until you click List in Creator Manager at launch time."}
+            </span>
+          </label>
+
+          <label class="field">
+            <span>Start Time (UTC, optional)</span>
+            <input
+              type="datetime-local"
+              class="field-input mono"
+              bind:value={dropsStartAtLocal}
+              data-testid="launch-drops-start-at"
+              disabled={isLaunching}
+            />
+            <span class="field-hint">Blank = live immediately</span>
+          </label>
+
+          <label class="field">
+            <span>End Time (UTC, optional)</span>
+            <input
+              type="datetime-local"
+              class="field-input mono"
+              bind:value={dropsEndAtLocal}
+              data-testid="launch-drops-end-at"
+              disabled={isLaunching}
+            />
+            <span class="field-hint">Blank = no scheduled end</span>
+          </label>
+
+          <label class="field">
+            <span>Start Block Height (optional)</span>
+            <input
+              type="number"
+              class="field-input mono"
+              min="1"
+              step="1"
+              placeholder="e.g. 280500"
+              bind:value={dropsStartHeight}
+              data-testid="launch-drops-start-height"
+              disabled={isLaunching}
+            />
+          </label>
+
+          <label class="field">
+            <span>End Block Height (optional)</span>
+            <input
+              type="number"
+              class="field-input mono"
+              min="1"
+              step="1"
+              placeholder="e.g. 290000"
+              bind:value={dropsEndHeight}
+              data-testid="launch-drops-end-height"
+              disabled={isLaunching}
+            />
+          </label>
+
+          <label class="field">
+            <span>Max per Address (optional)</span>
+            <input
+              type="number"
+              class="field-input mono"
+              min="1"
+              step="1"
+              placeholder="Unlimited"
+              bind:value={dropsMaxPerAddress}
+              data-testid="launch-drops-max-per-address"
+              disabled={isLaunching}
+            />
+            <span class="field-hint">Blank = unlimited (one wallet can collect all)</span>
+          </label>
+
+          <label class="field">
+            <span>Max per Transaction (optional)</span>
+            <input
+              type="number"
+              class="field-input mono"
+              min="1"
+              max={NFT_BATCH_LIMIT}
+              step="1"
+              placeholder={String(NFT_BATCH_LIMIT)}
+              bind:value={dropsMaxPerTx}
+              data-testid="launch-drops-max-per-tx"
+              disabled={isLaunching}
+            />
+            <span class="field-hint">Blank = {NFT_BATCH_LIMIT} (protocol cap)</span>
+          </label>
+        </div>
+
+        <div class="allowlist-box">
+          <label class="checkbox-field drops-toggle-row">
+            <input
+              type="checkbox"
+              bind:checked={dropsAllowlistEnabled}
+              data-testid="launch-drops-allowlist-enabled"
+              disabled={isLaunching}
+            />
+            <span>Enable Allowlist / Whitelist Phase</span>
+          </label>
+
+          {#if dropsAllowlistEnabled}
+            <div class="drops-grid">
+              <label class="field">
+                <span>Allowlist Start Time (UTC)</span>
+                <input
+                  type="datetime-local"
+                  class="field-input mono"
+                  bind:value={dropsAllowlistStartAtLocal}
+                  data-testid="launch-drops-allowlist-start-at"
+                  disabled={isLaunching}
+                />
+              </label>
+
+              <label class="field">
+                <span>Allowlist Price (NOID, optional)</span>
+                <input
+                  type="text"
+                  class="field-input mono"
+                  placeholder="Same as drop price"
+                  bind:value={dropsAllowlistPriceNoid}
+                  data-testid="launch-drops-allowlist-price"
+                  disabled={isLaunching}
+                />
+              </label>
+            </div>
+
+            <label class="field">
+              <span>Allowlist Addresses (CSV or newline: o1... or o1...,maxAllocation)</span>
+              <textarea
+                rows="3"
+                class="field-input mono"
+                placeholder="o1exampleaddress1,2&#10;o1exampleaddress2"
+                bind:value={dropsAllowlistText}
+                data-testid="launch-drops-allowlist-text"
+                disabled={isLaunching}
+              ></textarea>
+              <span class="field-hint">
+                {dropsAllowlistPreview.entries.length} valid address{dropsAllowlistPreview.entries.length === 1 ? "" : "es"}
+                {#if dropsAllowlistPreview.invalidLines.length > 0}
+                  · <span class="err-inline">{dropsAllowlistPreview.invalidLines.length} invalid line(s)</span>
+                {/if}
+              </span>
+            </label>
+          {/if}
+        </div>
+      {/if}
+    </div>
+
     <div class="btn-row">
       <button
         type="button"
@@ -1439,6 +1885,42 @@
           <span class="cell-val mono">{publishedCount} / {publishQueue.length}</span>
         </div>
       </div>
+
+      {#if dropsEnabled || dropsPublishState !== "idle"}
+        <div class="drops-status-box" data-testid="launch-drops-status">
+          {#if dropsPublishState === "publishing"}
+            <span class="pill pill-accent">Publishing to Launchpad Drops…</span>
+          {:else if dropsPublishState === "published" && dropsRegisteredId}
+            <span class="pill pill-ok">Published to Launchpad Drops</span>
+            <a
+              href={formatLaunchpadHash({ stage: "drops", collectionId: dropsRegisteredId })}
+              class="btn btn-primary btn-sm"
+              data-testid="launch-view-drop-link"
+            >
+              View Drop &amp; Manage ↗
+            </a>
+          {:else if dropsPublishState === "failed"}
+            <span class="pill pill-err">Drops publish failed</span>
+            <span class="field-hint err-inline">{dropsPublishError}</span>
+            {#if capturedCollectionId}
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                data-testid="launch-drops-retry-btn"
+                onclick={() =>
+                  void publishDropToRegistry({
+                    collectionId: capturedCollectionId!,
+                    creatorAddress: dropsCreatorAddress ?? wallet?.address ?? "",
+                    steps: queueSteps,
+                    savedReceipts: receipts,
+                  })}
+              >
+                Retry Drops Publish
+              </button>
+            {/if}
+          {/if}
+        </div>
+      {/if}
 
       {#if confirmedTxids.length > 0}
         <div class="txid-list">
@@ -1893,9 +2375,70 @@
     word-break: break-all;
   }
 
+  .drops-config-box {
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    background: var(--surface-inset);
+    padding: 0.78rem 0.9rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+  }
+
+  .drops-toggle-row {
+    padding-top: 0;
+  }
+
+  .drops-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0.65rem 0.8rem;
+  }
+
+  .price-input-row {
+    display: flex;
+    gap: 0.45rem;
+    align-items: center;
+  }
+
+  .price-input-row .field-input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .field-hint {
+    font-size: 0.72rem;
+    color: var(--text-subtle);
+    line-height: 1.38;
+  }
+
+  .err-inline {
+    color: #fca5a5;
+  }
+
+  .allowlist-box {
+    border-top: 1px solid var(--border);
+    padding-top: 0.65rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+
+  .drops-status-box {
+    display: flex;
+    align-items: center;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+    padding: 0.62rem 0.78rem;
+    border-radius: var(--radius-sm);
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+  }
+
   @media (max-width: 900px) {
     .two-col,
-    .summary-strip {
+    .summary-strip,
+    .drops-grid {
       grid-template-columns: 1fr;
     }
 

@@ -18,10 +18,14 @@ import {
   type HealthResponse,
 } from "@pylon-launchpad/shared";
 import { loadConfig, type ServerConfig } from "./config.js";
+import { registerDropsRoutes } from "./drops.js";
+import { SupabaseDropsStore, type DropsStore } from "./drops-store.js";
+import { SupabaseClient } from "./supabase.js";
 
 export interface CreateAppOptions {
   config?: ServerConfig;
   fetchImpl?: typeof fetch;
+  dropsStore?: DropsStore;
 }
 
 const MEDIA_PUBLISH_TIMEOUT_MS = 60_000;
@@ -72,7 +76,13 @@ function normalizeRpcId(rawId: unknown): string | number | null {
 
 function scrubSecrets(text: string, config: ServerConfig): string {
   let out = text;
-  for (const secret of [config.pylonApiKey, config.pylonRpcUrl]) {
+  for (const secret of [
+    config.pylonApiKey,
+    config.pylonRpcUrl,
+    config.supabaseSecretKey ?? "",
+    config.supabasePublishableKey ?? "",
+    config.supabaseUrl ?? "",
+  ]) {
     if (secret) {
       out = out.split(secret).join("[redacted]");
     }
@@ -196,6 +206,24 @@ export function createApp(options: CreateAppOptions = {}): Hono {
   const config = options.config ?? loadConfig();
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
 
+  const dropsStore: DropsStore | null =
+    options.dropsStore ??
+    (config.supabaseUrl && config.supabaseSecretKey
+      ? new SupabaseDropsStore(
+          new SupabaseClient({
+            url: config.supabaseUrl,
+            secretKey: config.supabaseSecretKey,
+            fetchImpl,
+            timeoutMs: config.rpcTimeoutMs,
+            secretsToScrub: [
+              config.pylonApiKey,
+              config.pylonRpcUrl,
+              config.supabasePublishableKey ?? "",
+            ],
+          }),
+        )
+      : null);
+
   const app = new Hono();
 
   app.onError((_err, c) => {
@@ -212,8 +240,8 @@ export function createApp(options: CreateAppOptions = {}): Hono {
       if (allowedOrigin) {
         c.header("Access-Control-Allow-Origin", allowedOrigin);
         c.header("Vary", "Origin");
-        c.header("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
-        c.header("Access-Control-Allow-Headers", "Content-Type");
+        c.header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS");
+        c.header("Access-Control-Allow-Headers", "Content-Type, X-Creator-Token");
         c.header("Access-Control-Max-Age", "86400");
       }
       return c.body(null, 204);
@@ -234,9 +262,16 @@ export function createApp(options: CreateAppOptions = {}): Hono {
       protocolVersion: PARANO1D_PROTOCOL_VERSION,
       pylonConfigured: Boolean(config.pylonRpcUrl && config.pylonApiKey),
       mediaConfigured: Boolean(config.mediaUrl && config.mediaOrigin),
+      dropsConfigured: Boolean(dropsStore),
       ...(config.mediaOrigin ? { mediaOrigin: config.mediaOrigin } : {}),
     };
     return c.json(body, 200);
+  });
+
+  registerDropsRoutes(app, {
+    store: dropsStore,
+    config,
+    fetchImpl,
   });
 
   app.post("/api/rpc", async (c) => {

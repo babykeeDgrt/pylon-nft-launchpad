@@ -1,0 +1,2444 @@
+<script lang="ts">
+  import { onDestroy, onMount } from "svelte";
+  import {
+    deriveDropPhase,
+    formatLaunchpadHash,
+    formatNoidCompact,
+    NFT_BATCH_LIMIT,
+    NOIDIUM_NFTS_URL,
+    parseAllowlistText,
+    validateDropConfig,
+    validateDropMetadata,
+    type DropBuyerEligibility,
+    type DropDetailResponse,
+    type DropEditionRecord,
+    type DropEditionStatus,
+    type DropListingStrategy,
+    type DropPhase,
+    type ReserveEditionsResponse,
+    type TxInfo,
+  } from "@pylon-launchpad/shared";
+  import type { NativeClientPlan } from "parano1d-prover-wasm";
+  import {
+    callRpcOrThrow,
+    confirmDropListingChange,
+    confirmDropPurchase,
+    DropsApiError,
+    getDropAllowlist,
+    getDropDetail,
+    getMediaImageUrl,
+    releaseDropReservation,
+    reserveDropEditions,
+    syncDrop,
+    updateDrop,
+    updateDropAllowlist,
+  } from "../lib/api";
+  import {
+    clampBuyQuantity,
+    computeClockOffsetMs,
+    computeDropProgressPct,
+    datetimeLocalUtcToIso,
+    formatDropPriceLabel,
+    formatDropPriceShort,
+    formatShortAddress,
+    getAdjustedNowMs,
+    getCreatorToken,
+    getDropCostSummary,
+    getDropCountdownInfo,
+    getDropEffectivePriceMicronoid,
+    isFreeMintPrice,
+    isoToDatetimeLocalValue,
+    removeCreatorToken,
+    setCreatorToken,
+  } from "../lib/drops";
+  import {
+    canonicalNativeRequest,
+    constructAndVerifyReceipt,
+    hexToBytes,
+    parseNoidToMicronoid,
+    parseSecretHexToBytes,
+    RpcClientError,
+    toProverOperationPlan,
+    validateAddressIndexInput,
+    wipeBytes,
+    type WalletCredentials,
+    type WalletMode,
+  } from "../lib/launch";
+  import { disposeProverWorker, getProverClient } from "../lib/prover";
+
+  interface Props {
+    collectionId: string;
+    onBack: () => void;
+    active?: boolean;
+  }
+
+  let { collectionId, onBack, active = true }: Props = $props();
+
+  const NOIDNT21_HEX_PREFIX = "4e4f49444e543231";
+  const NOIDTO21_HEX_PREFIX = "4e4f4944544f3231";
+
+  let detail = $state<DropDetailResponse | null>(null);
+  let loading = $state(true);
+  let syncing = $state(false);
+  let errorMessage = $state<string | null>(null);
+  let statusBanner = $state<{ tone: "ok" | "warn" | "err"; text: string } | null>(null);
+
+  let clockOffsetMs = $state(0);
+  let tickNowMs = $state(Date.now());
+  let tickTimer: ReturnType<typeof setInterval> | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+
+  // Filters
+  let statusFilter = $state<"all" | DropEditionStatus>("all");
+  let selectedTraits = $state<Record<string, string>>({});
+  let editionSort = $state<"serial" | "rarity" | "price">("serial");
+
+  // Eligibility checker
+  let eligibilityAddress = $state("");
+  let eligibilityLoading = $state(false);
+  let eligibility = $state<DropBuyerEligibility | null>(null);
+
+  // Non-custodial in-memory wallet (buyer OR creator signing)
+  let walletMode = $state<WalletMode>("spend");
+  let addressIndexInput = $state(0);
+  let rawSecretHex = $state("");
+  let wallet = $state<WalletCredentials | null>(null);
+  let walletBusy = $state(false);
+  let walletError = $state<string | null>(null);
+
+  // Buyer checkout state
+  let buyPanelEl: HTMLElement | null = $state(null);
+  let selectedSerials = $state<number[]>([]);
+  let buyQuantityInput = $state(1);
+  let isBuying = $state(false);
+  let buyProgress = $state<string[]>([]);
+  let activeReservation = $state<ReserveEditionsResponse | null>(null);
+
+  // Creator Manager state
+  let creatorTokenInput = $state("");
+  let creatorToken = $state<string | null>(null);
+  let creatorTokenBusy = $state(false);
+  let creatorTokenError = $state<string | null>(null);
+  let managerOpen = $state(false);
+  let managerSaving = $state(false);
+  let editName = $state("");
+  let editDescription = $state("");
+  let editWebsite = $state("");
+  let editStartAt = $state("");
+  let editEndAt = $state("");
+  let editStartHeight = $state<string | number | null>("");
+  let editEndHeight = $state<string | number | null>("");
+  let editPriceNoid = $state("");
+  let editMaxPerAddress = $state<string | number | null>("");
+  let editMaxPerTx = $state<string | number | null>("");
+  let editAllowlistEnabled = $state(false);
+  let editAllowlistStartAt = $state("");
+  let editAllowlistPriceNoid = $state("");
+  let editListingStrategy = $state<DropListingStrategy>("list_now");
+  let editPublished = $state(true);
+
+  let allowlistText = $state("");
+  let allowlistMode = $state<"replace" | "merge">("replace");
+  let allowlistLoading = $state(false);
+  let listExpiryOffset = $state(20_000);
+  let creatorActionBusy = $state<number | null>(null);
+
+  let copiedShare = $state(false);
+  let destroyed = false;
+  let lastObservedPhase: DropPhase | null = null;
+
+  let drop = $derived(detail?.drop ?? null);
+  let adjustedNowMs = $derived(getAdjustedNowMs(clockOffsetMs, tickNowMs));
+  let livePhase = $derived<DropPhase>(
+    drop ? deriveDropPhase(drop, adjustedNowMs, detail?.currentHeight ?? null) : "upcoming",
+  );
+  let effectiveDrop = $derived(drop ? { ...drop, phase: livePhase } : null);
+  let countdown = $derived(
+    effectiveDrop
+      ? getDropCountdownInfo(effectiveDrop, adjustedNowMs, detail?.currentHeight ?? null)
+      : null,
+  );
+  let effectivePriceMicronoid = $derived(
+    effectiveDrop ? getDropEffectivePriceMicronoid(effectiveDrop) : "1",
+  );
+  let isFreeMint = $derived(isFreeMintPrice(effectivePriceMicronoid));
+  let listedEditions = $derived(
+    (detail?.editions ?? []).filter((e) => e.status === "listed" && !isEditionReservedByOther(e)),
+  );
+  let maxBuyClamp = $derived(
+    clampBuyQuantity({
+      requested: buyQuantityInput,
+      availableListed: listedEditions.length,
+      maxPerTx: drop?.maxPerTx ?? NFT_BATCH_LIMIT,
+      remainingAllowance: eligibility?.remainingAllowance ?? drop?.maxPerAddress ?? null,
+    }),
+  );
+  let selectionOverLimit = $derived(
+    selectedSerials.length > 0 && selectedSerials.length > maxBuyClamp.maxAllowed,
+  );
+  let checkoutQuantity = $derived(
+    selectedSerials.length > 0
+      ? selectedSerials.length
+      : Math.max(1, maxBuyClamp.quantity || 1),
+  );
+  let unitCost = $derived(getDropCostSummary(effectivePriceMicronoid, 1));
+  let totalCost = $derived(getDropCostSummary(effectivePriceMicronoid, checkoutQuantity));
+  let hasActiveFilters = $derived(
+    statusFilter !== "all" || Object.values(selectedTraits).some((v) => v !== ""),
+  );
+  let allowlistPreview = $derived(
+    allowlistText.trim() ? parseAllowlistText(allowlistText) : null,
+  );
+
+  let soldPct = $derived(
+    drop ? computeDropProgressPct(drop.soldCount, drop.totalSupply) : 0,
+  );
+  let mintedPct = $derived(
+    drop ? computeDropProgressPct(drop.mintedCount, drop.totalSupply) : 0,
+  );
+
+  let filteredEditions = $derived.by(() => {
+    const all = detail?.editions ?? [];
+    const activeTraitEntries = Object.entries(selectedTraits).filter(([, v]) => v !== "");
+    const filtered = all.filter((ed) => {
+      if (statusFilter !== "all" && ed.status !== statusFilter) {
+        return false;
+      }
+      for (const [traitType, value] of activeTraitEntries) {
+        if (!ed.attributes.some((a) => a.trait_type === traitType && a.value === value)) {
+          return false;
+        }
+      }
+      return true;
+    });
+
+    const sorted = [...filtered];
+    sorted.sort((a, b) => {
+      if (editionSort === "rarity") {
+        const ra = a.rarityRank ?? Number.MAX_SAFE_INTEGER;
+        const rb = b.rarityRank ?? Number.MAX_SAFE_INTEGER;
+        return ra - rb || a.serial - b.serial;
+      }
+      if (editionSort === "price") {
+        const pa = a.askMicronoid ? BigInt(a.askMicronoid) : BigInt(effectivePriceMicronoid);
+        const pb = b.askMicronoid ? BigInt(b.askMicronoid) : BigInt(effectivePriceMicronoid);
+        return pa < pb ? -1 : pa > pb ? 1 : a.serial - b.serial;
+      }
+      return a.serial - b.serial;
+    });
+    return sorted;
+  });
+
+  let editionCards = $derived(
+    filteredEditions.map((ed) => ({
+      ed,
+      isSelected: selectedSerials.includes(ed.serial),
+      reservedNow: isEditionReservedActive(ed),
+    })),
+  );
+
+  let traitFilterGroups = $derived(
+    (detail?.traits ?? []).map((trait) => ({
+      traitType: trait.traitType,
+      values: trait.values.map((v) => ({
+        ...v,
+        activeChip: selectedTraits[trait.traitType] === v.value,
+        testId: `trait-filter-${trait.traitType.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-${v.value.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`,
+      })),
+    })),
+  );
+
+  function isEditionReservedByOther(ed: DropEditionRecord): boolean {
+    if (!ed.reservedUntil) return false;
+    const untilMs = Date.parse(ed.reservedUntil);
+    if (!Number.isFinite(untilMs) || untilMs <= adjustedNowMs) return false;
+    if (wallet && ed.reservedBy === wallet.address) return false;
+    return true;
+  }
+
+  function isEditionReservedActive(ed: DropEditionRecord): boolean {
+    if (!ed.reservedUntil) return false;
+    const untilMs = Date.parse(ed.reservedUntil);
+    return Number.isFinite(untilMs) && untilMs > adjustedNowMs;
+  }
+
+  function hydrateManagerFields(d: DropDetailResponse["drop"]): void {
+    editName = d.name;
+    editDescription = d.description ?? "";
+    editWebsite = d.website ?? "";
+    editStartAt = isoToDatetimeLocalValue(d.startAt);
+    editEndAt = isoToDatetimeLocalValue(d.endAt);
+    editStartHeight = d.startHeight ? String(d.startHeight) : "";
+    editEndHeight = d.endHeight ? String(d.endHeight) : "";
+    editPriceNoid = formatNoidCompact(d.mintPriceMicronoid);
+    editMaxPerAddress = d.maxPerAddress !== null ? String(d.maxPerAddress) : "";
+    editMaxPerTx = String(d.maxPerTx);
+    editAllowlistEnabled = d.allowlistEnabled;
+    editAllowlistStartAt = isoToDatetimeLocalValue(d.allowlistStartAt);
+    editAllowlistPriceNoid = d.allowlistPriceMicronoid
+      ? formatNoidCompact(d.allowlistPriceMicronoid)
+      : "";
+    editListingStrategy = d.listingStrategy;
+    editPublished = d.published;
+  }
+
+  async function loadDetail(checkAddr?: string, updateForm = false): Promise<void> {
+    if (!detail) loading = true;
+    errorMessage = null;
+    try {
+      const addr = (checkAddr ?? eligibilityAddress).trim() || undefined;
+      const res = await getDropDetail(collectionId, addr);
+      if (destroyed) return;
+      detail = res;
+      lastObservedPhase = res.drop.phase;
+      clockOffsetMs = computeClockOffsetMs(res.serverNow);
+      if (res.eligibility !== undefined) {
+        eligibility = res.eligibility ?? null;
+      }
+      // Drop any selected serials that are no longer listed or got reserved by someone else.
+      if (selectedSerials.length > 0 && !isBuying) {
+        const availableSet = new Set(
+          res.editions
+            .filter((e) => e.status === "listed" && !isEditionReservedByOther(e))
+            .map((e) => e.serial),
+        );
+        const filtered = selectedSerials.filter((s) => availableSet.has(s));
+        if (filtered.length !== selectedSerials.length) {
+          selectedSerials = filtered;
+        }
+      }
+      if (updateForm || !managerOpen) {
+        hydrateManagerFields(res.drop);
+      }
+    } catch (err: unknown) {
+      if (destroyed) return;
+      errorMessage = err instanceof Error ? err.message : "Failed to load drop details.";
+    } finally {
+      if (!destroyed) {
+        loading = false;
+      }
+    }
+  }
+
+  async function handleCheckEligibility(): Promise<void> {
+    const addr = eligibilityAddress.trim();
+    if (!addr) return;
+    eligibilityLoading = true;
+    try {
+      await loadDetail(addr);
+    } finally {
+      eligibilityLoading = false;
+    }
+  }
+
+  async function handleSyncChain(): Promise<void> {
+    syncing = true;
+    statusBanner = null;
+    try {
+      await syncDrop(collectionId);
+      await loadDetail();
+      statusBanner = { tone: "ok", text: "Synced collection and listing state from chain." };
+    } catch (err: unknown) {
+      statusBanner = {
+        tone: "err",
+        text: err instanceof Error ? err.message : "Chain sync failed.",
+      };
+    } finally {
+      syncing = false;
+    }
+  }
+
+  async function handleCopyShareLink(): Promise<void> {
+    const url = `${window.location.origin}${window.location.pathname}${formatLaunchpadHash({ stage: "drops", collectionId })}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      copiedShare = true;
+      setTimeout(() => {
+        copiedShare = false;
+      }, 1500);
+    } catch {
+      statusBanner = { tone: "warn", text: `Share link: ${url}` };
+    }
+  }
+
+  function clearCurrentWallet(): void {
+    if (wallet) {
+      wipeBytes(wallet.secret);
+      wallet = null;
+    }
+  }
+
+  async function handleUnlockWallet(): Promise<void> {
+    walletError = null;
+    walletBusy = true;
+    const rawCopy = rawSecretHex;
+    rawSecretHex = "";
+    let parsed: Uint8Array | null = null;
+    try {
+      parsed = parseSecretHexToBytes(rawCopy);
+      const idx = walletMode === "master" ? validateAddressIndexInput(Number(addressIndexInput)) : 0;
+      const prover = await getProverClient();
+      const address =
+        walletMode === "master"
+          ? await prover.deriveAddressFromMaster(parsed, idx)
+          : await prover.deriveAddress(parsed);
+      clearCurrentWallet();
+      wallet = { mode: walletMode, secret: parsed, addressIndex: idx, address };
+      parsed = null;
+      eligibilityAddress = address;
+      void loadDetail(address);
+    } catch (err: unknown) {
+      wipeBytes(parsed);
+      walletError = err instanceof Error ? err.message : "Failed to unlock wallet.";
+    } finally {
+      walletBusy = false;
+    }
+  }
+
+  function handleLockWallet(): void {
+    rawSecretHex = "";
+    walletError = null;
+    clearCurrentWallet();
+    disposeProverWorker();
+  }
+
+  function toggleSerialSelection(serial: number): void {
+    if (selectedSerials.includes(serial)) {
+      selectedSerials = selectedSerials.filter((s) => s !== serial);
+    } else {
+      selectedSerials = [...selectedSerials, serial].sort((a, b) => a - b);
+    }
+  }
+
+  function scrollToBuyPanel(): void {
+    buyPanelEl?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function resetEditionFilters(): void {
+    statusFilter = "all";
+    selectedTraits = {};
+    editionSort = "serial";
+  }
+
+  async function submitNativeIntentWithRetry(params: {
+    request: Parameters<typeof canonicalNativeRequest>[0];
+    stepKind: "list_nft";
+    label: string;
+    onRetry?: (message: string) => void;
+  }): Promise<{ txid: string; receiptHex: string }> {
+    if (!wallet) throw new Error("Unlock your wallet first.");
+    const prover = await getProverClient();
+    const maxTipRetries = 3;
+
+    for (let attempt = 0; attempt <= maxTipRetries; attempt += 1) {
+      try {
+        const canonical = canonicalNativeRequest(params.request);
+        const plan = await callRpcOrThrow<NativeClientPlan>("paranoid_prepareNativeIntent", [
+          wallet.address,
+          canonical,
+          null,
+        ]);
+        const operationPlan = toProverOperationPlan(plan);
+        const proved =
+          wallet.mode === "master"
+            ? await prover.proveNativeIntentFromMaster(
+                wallet.secret,
+                wallet.addressIndex,
+                operationPlan,
+              )
+            : await prover.proveNativeIntent(wallet.secret, operationPlan);
+
+        const intentHex = proved.authorized_intent_hex;
+        const lower = intentHex.trim().toLowerCase();
+        if (!lower.startsWith(NOIDNT21_HEX_PREFIX) && !lower.startsWith(NOIDTO21_HEX_PREFIX)) {
+          throw new Error("Prover returned invalid intent magic.");
+        }
+
+        const txid = await callRpcOrThrow<string>("paranoid_submitTxIntent", [intentHex]);
+        let confirmedTx: Record<string, unknown> | null = null;
+        for (let poll = 0; poll < 20; poll += 1) {
+          if (poll > 0) {
+            await new Promise((resolve) => setTimeout(resolve, 1200));
+          }
+          const tx = await callRpcOrThrow<Record<string, unknown> | null>("paranoid_getTx", [txid]);
+          if (
+            tx &&
+            (tx.confirmed === true ||
+              (typeof tx.confirmations === "number" && tx.confirmations >= 1) ||
+              (typeof tx.height === "number" && tx.height > 0) ||
+              (typeof tx.block_height === "number" && tx.block_height > 0))
+          ) {
+            confirmedTx = tx;
+            break;
+          }
+        }
+
+        if (!confirmedTx) {
+          throw new Error(`${params.label}: tx ${txid} not confirmed in time.`);
+        }
+
+        const receipt = await constructAndVerifyReceipt({
+          txid,
+          stepKind: params.stepKind,
+          metadataHashes: [],
+          authorizedIntentBytes: hexToBytes(intentHex),
+          prover: {
+            buildReceipt: prover.buildReceipt.bind(prover),
+            headerFromRpc: prover.headerFromRpc.bind(prover),
+          },
+          callRpcFn: (method, p) => callRpcOrThrow(method, p),
+          prefetchedTx: confirmedTx as unknown as (TxInfo & { receipt_hex?: string }),
+        });
+
+        return { txid, receiptHex: receipt.receiptHex };
+      } catch (err: unknown) {
+        const isTipChanged =
+          err instanceof RpcClientError && err.classified.kind === "tip_changed";
+        if (isTipChanged && attempt < maxTipRetries) {
+          const msg = `${params.label}: chain tip changed (-32041), retrying…`;
+          if (params.onRetry) {
+            params.onRetry(msg);
+          } else {
+            buyProgress = [...buyProgress, msg];
+          }
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw new Error(`${params.label}: exhausted retries.`);
+  }
+
+  async function handleBuyCheckout(): Promise<void> {
+    if (!wallet || !drop) return;
+    isBuying = true;
+    buyProgress = [];
+    statusBanner = null;
+    let reservation: ReserveEditionsResponse | null = null;
+    let completedCount = 0;
+
+    try {
+      const reservePayload =
+        selectedSerials.length > 0
+          ? { buyerAddress: wallet.address, serials: selectedSerials }
+          : { buyerAddress: wallet.address, quantity: maxBuyClamp.quantity };
+
+      buyProgress = ["Reserving edition(s) atomically…"];
+      reservation = await reserveDropEditions(collectionId, reservePayload);
+      activeReservation = reservation;
+      buyProgress = [
+        ...buyProgress,
+        `Reserved #${reservation.serials.join(", #")} (expires ${new Date(reservation.expiresAt).toLocaleTimeString()}).`,
+      ];
+
+      for (const serial of reservation.serials) {
+        const edition = detail?.editions.find((e) => e.serial === serial);
+        const askMicronoid = edition?.askMicronoid ?? reservation.cost.askMicronoid;
+        buyProgress = [...buyProgress, `Proving buy_nft for Edition #${serial} in Web Worker…`];
+        const { txid, receiptHex } = await submitNativeIntentWithRetry({
+          request: {
+            action: "buy_nft",
+            collection_id: collectionId,
+            serial: String(serial),
+            maximum_ask_micronoid: askMicronoid,
+          },
+          stepKind: "list_nft",
+          label: `Buy #${serial}`,
+        });
+
+        await confirmDropPurchase(collectionId, {
+          buyerAddress: wallet.address,
+          serial,
+          txid,
+          receiptHex,
+          reservationId: reservation.reservationId,
+          priceMicronoid: askMicronoid,
+        });
+        completedCount += 1;
+        buyProgress = [...buyProgress, `Confirmed Edition #${serial} (tx ${txid.slice(0, 12)}…).`];
+      }
+
+      selectedSerials = [];
+      activeReservation = null;
+      statusBanner = {
+        tone: "ok",
+        text: `Purchased ${completedCount} edition${completedCount === 1 ? "" : "s"} successfully.`,
+      };
+      await loadDetail(wallet.address);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Purchase failed.";
+      buyProgress = [...buyProgress, `Stopped: ${msg}`];
+      statusBanner = { tone: "err", text: msg };
+      if (reservation && completedCount < reservation.serials.length) {
+        try {
+          await releaseDropReservation(collectionId, reservation.reservationId, wallet.address);
+          buyProgress = [...buyProgress, "Released unused reservation."];
+        } catch {
+          // Reservation expires automatically after TTL.
+        }
+        activeReservation = null;
+      }
+      await loadDetail(wallet.address);
+    } finally {
+      isBuying = false;
+    }
+  }
+
+  async function handleSaveCreatorToken(): Promise<void> {
+    const token = creatorTokenInput.trim();
+    if (!token) return;
+    creatorTokenBusy = true;
+    creatorTokenError = null;
+    statusBanner = null;
+    try {
+      // Verify the creator token against the server before storing or unlocking.
+      await getDropAllowlist(collectionId, token);
+      if (destroyed) return;
+      setCreatorToken(collectionId, token);
+      creatorToken = token;
+      creatorTokenInput = "";
+      managerOpen = true;
+      if (drop) hydrateManagerFields(drop);
+      statusBanner = { tone: "ok", text: "Creator manage token verified and saved in this browser." };
+    } catch (err: unknown) {
+      if (destroyed) return;
+      const msg =
+        err instanceof DropsApiError && (err.status === 401 || err.status === 403)
+          ? "Invalid creator management token for this collection."
+          : err instanceof Error
+            ? err.message
+            : "Could not verify creator management token.";
+      creatorTokenError = msg;
+      statusBanner = { tone: "err", text: msg };
+    } finally {
+      if (!destroyed) {
+        creatorTokenBusy = false;
+      }
+    }
+  }
+
+  function handleForgetCreatorToken(): void {
+    removeCreatorToken(collectionId);
+    creatorToken = null;
+    creatorTokenError = null;
+    managerOpen = false;
+    statusBanner = { tone: "ok", text: "Cleared saved creator manage token." };
+  }
+
+  async function handleSaveManagerSettings(): Promise<void> {
+    if (!creatorToken || !drop) return;
+    managerSaving = true;
+    statusBanner = null;
+    try {
+      const trimmedName = editName.trim();
+      const trimmedDesc = editDescription.trim();
+      const trimmedWeb = editWebsite.trim();
+      const metaCheck = validateDropMetadata({
+        name: trimmedName,
+        description: trimmedDesc || null,
+        website: trimmedWeb || null,
+      });
+      if (!metaCheck.ok) {
+        throw new Error(metaCheck.error);
+      }
+
+      const optText = (v: string | number | null | undefined): string | null =>
+        v === null || v === undefined ? null : String(v).trim() || null;
+
+      const priceMicro = parseNoidToMicronoid(String(editPriceNoid ?? ""));
+      const allowlistPriceText = optText(editAllowlistPriceNoid);
+      const allowlistPriceMicro = allowlistPriceText
+        ? parseNoidToMicronoid(allowlistPriceText)
+        : null;
+
+      const configCheck = validateDropConfig({
+        mintPriceMicronoid: priceMicro,
+        maxPerAddress: optText(editMaxPerAddress),
+        maxPerTx: optText(editMaxPerTx),
+        startAt: datetimeLocalUtcToIso(editStartAt),
+        endAt: datetimeLocalUtcToIso(editEndAt),
+        startHeight: optText(editStartHeight),
+        endHeight: optText(editEndHeight),
+        allowlistEnabled: editAllowlistEnabled,
+        allowlistStartAt: datetimeLocalUtcToIso(editAllowlistStartAt),
+        allowlistPriceMicronoid: allowlistPriceMicro,
+        listingStrategy: editListingStrategy,
+      });
+      if (!configCheck.ok) {
+        throw new Error(configCheck.error);
+      }
+
+      await updateDrop(
+        collectionId,
+        {
+          name: trimmedName,
+          description: trimmedDesc || null,
+          website: trimmedWeb || null,
+          mintPriceMicronoid: configCheck.value.mintPriceMicronoid,
+          maxPerAddress: configCheck.value.maxPerAddress,
+          maxPerTx: configCheck.value.maxPerTx,
+          startAt: configCheck.value.startAt,
+          endAt: configCheck.value.endAt,
+          startHeight: configCheck.value.startHeight,
+          endHeight: configCheck.value.endHeight,
+          allowlistEnabled: configCheck.value.allowlistEnabled,
+          allowlistStartAt: configCheck.value.allowlistStartAt,
+          allowlistPriceMicronoid: configCheck.value.allowlistPriceMicronoid,
+          listingStrategy: configCheck.value.listingStrategy,
+          published: editPublished,
+        },
+        creatorToken,
+      );
+      await loadDetail(undefined, true);
+      statusBanner = { tone: "ok", text: "Updated drop settings." };
+    } catch (err: unknown) {
+      statusBanner = {
+        tone: "err",
+        text: err instanceof Error ? err.message : "Failed to update drop settings.",
+      };
+    } finally {
+      managerSaving = false;
+    }
+  }
+
+  async function handleLoadAllowlist(): Promise<void> {
+    if (!creatorToken) return;
+    allowlistLoading = true;
+    try {
+      const res = await getDropAllowlist(collectionId, creatorToken);
+      allowlistText = res.entries
+        .map((e) => (e.maxAllocation ? `${e.address},${e.maxAllocation}` : e.address))
+        .join("\n");
+      statusBanner = { tone: "ok", text: `Loaded ${res.count} allowlist entr${res.count === 1 ? "y" : "ies"}.` };
+    } catch (err: unknown) {
+      statusBanner = {
+        tone: "err",
+        text: err instanceof Error ? err.message : "Failed to load allowlist.",
+      };
+    } finally {
+      allowlistLoading = false;
+    }
+  }
+
+  async function handleSaveAllowlist(): Promise<void> {
+    if (!creatorToken) return;
+    const parsed = parseAllowlistText(allowlistText);
+    if (parsed.invalidLines.length > 0) {
+      const first = parsed.invalidLines[0]!;
+      statusBanner = {
+        tone: "err",
+        text: `Allowlist line ${first.line}: ${first.error}`,
+      };
+      return;
+    }
+    allowlistLoading = true;
+    try {
+      const res = await updateDropAllowlist(
+        collectionId,
+        { mode: allowlistMode, entries: parsed.entries },
+        creatorToken,
+      );
+      await loadDetail();
+      statusBanner = {
+        tone: "ok",
+        text: `Saved allowlist (${res.count} entries, mode: ${res.mode}).`,
+      };
+    } catch (err: unknown) {
+      statusBanner = {
+        tone: "err",
+        text: err instanceof Error ? err.message : "Failed to save allowlist.",
+      };
+    } finally {
+      allowlistLoading = false;
+    }
+  }
+
+  async function handleCreatorListEdition(edition: DropEditionRecord): Promise<void> {
+    if (!creatorToken || !wallet || !drop) {
+      statusBanner = {
+        tone: "warn",
+        text: "Unlock the creator wallet in the wallet panel and ensure creator token is set.",
+      };
+      return;
+    }
+    creatorActionBusy = edition.serial;
+    statusBanner = null;
+    try {
+      const askMicronoid = editPriceNoid.trim()
+        ? parseNoidToMicronoid(editPriceNoid)
+        : drop.mintPriceMicronoid;
+      const offset = Math.max(10, Math.floor(Number(listExpiryOffset) || 20_000));
+      const baseHeight = detail?.currentHeight ?? 0;
+      const expiryHeight = baseHeight > 0 ? baseHeight + offset : offset;
+
+      const { txid, receiptHex } = await submitNativeIntentWithRetry({
+        request: {
+          action: "list_nft",
+          collection_id: collectionId,
+          serial: String(edition.serial),
+          ask_micronoid: askMicronoid,
+          expiry_height: expiryHeight,
+        },
+        stepKind: "list_nft",
+        label: `List #${edition.serial}`,
+        onRetry: (msg) => {
+          statusBanner = { tone: "warn", text: msg };
+        },
+      });
+
+      await confirmDropListingChange(
+        collectionId,
+        {
+          action: "list",
+          serial: edition.serial,
+          txid,
+          receiptHex,
+          askMicronoid,
+          expiryHeight,
+        },
+        creatorToken,
+      );
+      await loadDetail();
+      statusBanner = { tone: "ok", text: `Listed Edition #${edition.serial}.` };
+    } catch (err: unknown) {
+      statusBanner = {
+        tone: "err",
+        text: err instanceof Error ? err.message : `Failed to list #${edition.serial}.`,
+      };
+    } finally {
+      creatorActionBusy = null;
+    }
+  }
+
+  async function handleCreatorCancelListing(edition: DropEditionRecord): Promise<void> {
+    if (!creatorToken || !wallet) {
+      statusBanner = {
+        tone: "warn",
+        text: "Unlock the creator wallet in the wallet panel and ensure creator token is set.",
+      };
+      return;
+    }
+    creatorActionBusy = edition.serial;
+    statusBanner = null;
+    try {
+      const { txid, receiptHex } = await submitNativeIntentWithRetry({
+        request: {
+          action: "cancel_listing",
+          collection_id: collectionId,
+          serial: String(edition.serial),
+        },
+        stepKind: "list_nft",
+        label: `Cancel #${edition.serial}`,
+        onRetry: (msg) => {
+          statusBanner = { tone: "warn", text: msg };
+        },
+      });
+
+      await confirmDropListingChange(
+        collectionId,
+        {
+          action: "cancel",
+          serial: edition.serial,
+          txid,
+          receiptHex,
+        },
+        creatorToken,
+      );
+      await loadDetail();
+      statusBanner = { tone: "ok", text: `Cancelled listing for Edition #${edition.serial}.` };
+    } catch (err: unknown) {
+      statusBanner = {
+        tone: "err",
+        text: err instanceof Error ? err.message : `Failed to cancel #${edition.serial}.`,
+      };
+    } finally {
+      creatorActionBusy = null;
+    }
+  }
+
+  function phaseClass(phase: DropPhase): string {
+    if (phase === "live") return "pill pill-ok";
+    if (phase === "allowlist") return "pill pill-accent";
+    if (phase === "upcoming") return "pill pill-info";
+    if (phase === "ended") return "pill pill-err";
+    return "pill";
+  }
+
+  function editionStatusClass(status: DropEditionStatus): string {
+    if (status === "listed") return "pill pill-ok";
+    if (status === "sold") return "pill pill-accent";
+    if (status === "cancelled") return "pill pill-err";
+    return "pill";
+  }
+
+  function toggleTraitFilter(traitType: string, value: string): void {
+    if (selectedTraits[traitType] === value) {
+      const next = { ...selectedTraits };
+      delete next[traitType];
+      selectedTraits = next;
+    } else {
+      selectedTraits = { ...selectedTraits, [traitType]: value };
+    }
+  }
+
+  function formatActivityLabel(type: string): string {
+    return type.replaceAll("_", " ");
+  }
+
+  function stopTimers(): void {
+    if (tickTimer !== null) {
+      clearInterval(tickTimer);
+      tickTimer = null;
+    }
+    if (pollTimer !== null) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  }
+
+  $effect(() => {
+    const id = collectionId;
+    creatorToken = getCreatorToken(id);
+    if (creatorToken) {
+      managerOpen = true;
+    }
+  });
+
+  $effect(() => {
+    const observed = livePhase;
+    if (lastObservedPhase !== null && observed !== lastObservedPhase && !isBuying && active) {
+      lastObservedPhase = observed;
+      void loadDetail();
+    }
+  });
+
+  onMount(() => {
+    void loadDetail(undefined, true);
+    tickTimer = setInterval(() => {
+      tickNowMs = Date.now();
+    }, 1000);
+    pollTimer = setInterval(() => {
+      if (active && typeof document !== "undefined" && document.visibilityState === "visible") {
+        void loadDetail();
+      }
+    }, 20_000);
+    return () => stopTimers();
+  });
+
+  onDestroy(() => {
+    destroyed = true;
+    stopTimers();
+    if (activeReservation && !isBuying && wallet) {
+      void releaseDropReservation(
+        collectionId,
+        activeReservation.reservationId,
+        wallet.address,
+      ).catch(() => undefined);
+    }
+    clearCurrentWallet();
+  });
+</script>
+
+<div class="detail-root" data-testid="drop-detail-view">
+  <div class="detail-nav">
+    <button
+      type="button"
+      class="btn btn-ghost btn-sm"
+      data-testid="drop-back-btn"
+      onclick={onBack}
+    >
+      ← All Drops
+    </button>
+
+    <div class="nav-actions">
+      <button
+        type="button"
+        class="btn btn-ghost btn-sm"
+        data-testid="drop-copy-share-btn"
+        onclick={() => void handleCopyShareLink()}
+      >
+        {copiedShare ? "Copied!" : "Copy Share Link"}
+      </button>
+      <button
+        type="button"
+        class="btn btn-ghost btn-sm"
+        data-testid="drop-sync-btn"
+        disabled={syncing}
+        onclick={() => void handleSyncChain()}
+      >
+        {syncing ? "Syncing…" : "Sync Chain"}
+      </button>
+      <a
+        href={NOIDIUM_NFTS_URL}
+        target="_blank"
+        rel="noopener noreferrer"
+        class="btn btn-ghost btn-sm"
+        data-testid="drop-noidium-link"
+      >
+        Trade on Noidium ↗
+      </a>
+    </div>
+  </div>
+
+  {#if statusBanner}
+    <div
+      class={`status-bar tone-${statusBanner.tone}`}
+      role={statusBanner.tone === "err" ? "alert" : "status"}
+      data-testid="drop-status-banner"
+    >
+      {statusBanner.text}
+    </div>
+  {/if}
+
+  {#if loading && !drop}
+    <div class="panel-card">Loading drop details…</div>
+  {:else if errorMessage && !drop}
+    <div class="panel-card error-panel" role="alert">
+      <p>{errorMessage}</p>
+    </div>
+  {:else if drop && detail}
+    <!-- Hero -->
+    <section class="hero-card">
+      <div class="hero-media">
+        {#if drop.coverImageHash}
+          <img
+            src={getMediaImageUrl(drop.coverImageHash)}
+            alt={drop.name}
+            class="hero-img"
+          />
+        {:else}
+          <div class="hero-placeholder" aria-hidden="true">
+            <svg viewBox="0 0 64 64" width="64" height="64" fill="none">
+              <rect width="64" height="64" rx="12" fill="#171c24" stroke="#2f3948" />
+              <path d="M32 14L48 46H40L32 29L24 46H16L32 14Z" fill="#f59e0b" />
+            </svg>
+          </div>
+        {/if}
+      </div>
+
+      <div class="hero-copy">
+        <div class="hero-badges">
+          <span class={phaseClass(livePhase)} data-testid="drop-detail-phase">
+            <span class="status-dot" aria-hidden="true"></span>
+            {livePhase}
+          </span>
+          {#if isFreeMint}
+            <span class="pill pill-accent mono">Free Mint (min)</span>
+          {/if}
+          {#if drop.allowlistEnabled}
+            <span class="pill">Allowlist Enabled</span>
+          {/if}
+          {#if detail.currentHeight !== null}
+            <span class="pill mono">Block #{detail.currentHeight.toLocaleString("en-US")}</span>
+          {/if}
+        </div>
+
+        <h2 class="hero-title" data-testid="drop-detail-name">{drop.name}</h2>
+
+        {#if drop.description}
+          <p class="hero-desc">{drop.description}</p>
+        {/if}
+
+        <div class="hero-meta mono">
+          <span>ID: {formatShortAddress(drop.collectionId, 10, 8)}</span>
+          <span>Creator: {formatShortAddress(drop.creatorAddress, 8, 6)}</span>
+          {#if drop.website}
+            <a href={drop.website} target="_blank" rel="noopener noreferrer">Website ↗</a>
+          {/if}
+        </div>
+
+        <div class="progress-block">
+          <div class="progress-meta mono">
+            <span data-testid="drop-detail-progress-text">
+              {drop.soldCount.toLocaleString("en-US")} / {drop.totalSupply.toLocaleString("en-US")} sold
+              · {drop.remainingSupply.toLocaleString("en-US")} left
+            </span>
+            <span>{soldPct.toFixed(1)}%</span>
+          </div>
+          <div
+            class="progress-track"
+            role="progressbar"
+            aria-valuemin={0}
+            aria-valuemax={drop.totalSupply}
+            aria-valuenow={drop.soldCount}
+          >
+            <div class="progress-minted" style:width={`${mintedPct}%`}></div>
+            <div
+              class={["progress-sold", { done: drop.phase === "completed" }]}
+              style:width={`${soldPct}%`}
+            ></div>
+          </div>
+          <div class="progress-sub mono">
+            <span>{drop.mintedCount} minted</span>
+            <span>{drop.listedCount} listed</span>
+            <span>
+              {drop.maxPerAddress === null ? "Unlimited / wallet" : `Max ${drop.maxPerAddress} / wallet`}
+            </span>
+            <span>Max {drop.maxPerTx} / tx</span>
+          </div>
+        </div>
+
+        {#if countdown}
+          <div class="countdown-box" data-testid="drop-detail-countdown">
+            <span>{countdown.label}</span>
+            <strong class="mono">{countdown.formatted}</strong>
+          </div>
+        {/if}
+
+        {#if unitCost}
+          <div class="cost-card" data-testid="drop-cost-breakdown">
+            <div class="cost-row">
+              <span>Listing price (ask)</span>
+              <span class="mono">{formatDropPriceLabel(unitCost.askMicronoid)}</span>
+            </div>
+            <div class="cost-row">
+              <span>Protocol fee credit (v2.1.0, paid to seller)</span>
+              <span class="mono">+{formatNoidCompact(unitCost.feeCreditMicronoid)} NOID</span>
+            </div>
+            <div class="cost-row total">
+              <span>Total per NFT (plus network tx fee)</span>
+              <span class="mono">{formatNoidCompact(unitCost.totalSellerPaymentMicronoid)} NOID</span>
+            </div>
+          </div>
+        {/if}
+
+        <div class="hero-cta-row">
+          <button
+            type="button"
+            class="btn btn-primary"
+            data-testid="drop-open-buy-btn"
+            onclick={scrollToBuyPanel}
+            disabled={livePhase === "completed" || livePhase === "ended"}
+          >
+            {livePhase === "upcoming"
+              ? "Prepare Wallet"
+              : livePhase === "completed"
+                ? "Sold Out"
+                : `Buy / Mint (${formatDropPriceShort(effectivePriceMicronoid)})`}
+          </button>
+          <span class="soft-cap-note">
+            1 <span class="mono">buy_nft</span> tx per serial · Launchpad caps are app-layer enforced.
+          </span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Wallet + Buy Drawer + Eligibility -->
+    <div class="two-col">
+      <section bind:this={buyPanelEl} class="panel-card" aria-label="Non-custodial buyer checkout" data-testid="drop-buy-panel">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">Non-Custodial Checkout</h3>
+            <p class="panel-sub">
+              Unlock inside the browser Web Worker only — zero secrets leave your device.
+            </p>
+          </div>
+          <span class={wallet ? "pill pill-ok" : "pill"}>{wallet ? "Unlocked" : "Locked"}</span>
+        </div>
+
+        <div class="wallet-fields">
+          <div class="field-row">
+            <label class="field">
+              <span>Key Mode</span>
+              <select
+                class="field-input"
+                bind:value={walletMode}
+                data-testid="drop-wallet-mode"
+                disabled={walletBusy || isBuying}
+              >
+                <option value="spend">Direct Spend Secret</option>
+                <option value="master">Master Secret (HD)</option>
+              </select>
+            </label>
+
+            {#if walletMode === "master"}
+              <label class="field">
+                <span>Index</span>
+                <input
+                  type="number"
+                  class="field-input mono"
+                  min="0"
+                  max="99999"
+                  bind:value={addressIndexInput}
+                  disabled={walletBusy || isBuying}
+                />
+              </label>
+            {/if}
+          </div>
+
+          <label class="field">
+            <span>32-byte Secret Hex (cleared on unlock)</span>
+            <input
+              type="password"
+              class="field-input mono"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="0x… or 64 hex chars"
+              bind:value={rawSecretHex}
+              data-testid="drop-secret-input"
+              disabled={walletBusy || isBuying}
+            />
+          </label>
+
+          <div class="btn-row">
+            <button
+              type="button"
+              class="btn btn-primary btn-sm"
+              data-testid="drop-unlock-btn"
+              disabled={walletBusy || !rawSecretHex.trim() || isBuying}
+              onclick={() => void handleUnlockWallet()}
+            >
+              {walletBusy ? "Deriving…" : "Unlock Wallet"}
+            </button>
+            {#if wallet}
+              <button
+                type="button"
+                class="btn btn-danger-ghost btn-sm"
+                data-testid="drop-lock-btn"
+                disabled={isBuying}
+                onclick={handleLockWallet}
+              >
+                Lock &amp; Wipe
+              </button>
+            {/if}
+          </div>
+
+          {#if walletError}
+            <p class="inline-err" role="alert">{walletError}</p>
+          {/if}
+
+          {#if wallet}
+            <div class="addr-pill mono" data-testid="drop-wallet-address">
+              {wallet.address}
+            </div>
+          {/if}
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="checkout-fields">
+          {#if selectedSerials.length > 0}
+            <div class="selected-row">
+              <span class="mono">Selected: #{selectedSerials.join(", #")}</span>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                onclick={() => (selectedSerials = [])}
+              >
+                Clear
+              </button>
+            </div>
+          {:else}
+            <label class="field">
+              <span>Quantity (max {maxBuyClamp.maxAllowed})</span>
+              <input
+                type="number"
+                class="field-input mono"
+                min="1"
+                max={Math.max(1, maxBuyClamp.maxAllowed)}
+                bind:value={buyQuantityInput}
+                data-testid="drop-buy-quantity"
+                disabled={isBuying || maxBuyClamp.maxAllowed === 0}
+              />
+            </label>
+          {/if}
+
+          {#if totalCost}
+            <div class="checkout-total mono" data-testid="drop-checkout-total">
+              <span>Total ({totalCost.quantity} NFT{totalCost.quantity === 1 ? "" : "s"}):</span>
+              <strong>{formatNoidCompact(totalCost.grandTotalMicronoid)} NOID</strong>
+            </div>
+          {/if}
+
+          {#if selectionOverLimit}
+            <p class="inline-err" role="alert" data-testid="drop-selection-limit-error">
+              Selected {selectedSerials.length} editions, exceeding allowed limit ({maxBuyClamp.maxAllowed}).
+            </p>
+          {/if}
+
+          <button
+            type="button"
+            class="btn btn-primary"
+            data-testid="drop-buy-submit-btn"
+            disabled={!wallet ||
+              isBuying ||
+              listedEditions.length === 0 ||
+              selectionOverLimit ||
+              maxBuyClamp.maxAllowed === 0 ||
+              (livePhase !== "live" && livePhase !== "allowlist") ||
+              (eligibility !== null && !eligibility.canBuyNow)}
+            onclick={() => void handleBuyCheckout()}
+          >
+            {isBuying
+              ? "Purchasing…"
+              : livePhase === "upcoming"
+                ? "Not Started Yet"
+                : livePhase === "completed"
+                  ? "Sold Out"
+                  : livePhase === "ended"
+                    ? "Drop Ended"
+                    : `Confirm Buy (${checkoutQuantity})`}
+          </button>
+
+          {#if activeReservation}
+            <p class="reserve-note mono">
+              Active reservation #{activeReservation.serials.join(", #")} until
+              {new Date(activeReservation.expiresAt).toLocaleTimeString()}
+            </p>
+          {/if}
+
+          {#if buyProgress.length > 0}
+            <ul class="progress-log mono" data-testid="drop-buy-progress">
+              {#each buyProgress as line, i (i)}
+                <li>{line}</li>
+              {/each}
+            </ul>
+          {/if}
+        </div>
+      </section>
+
+      <section class="panel-card" aria-label="Allowlist and wallet eligibility">
+        <div class="panel-head">
+          <div>
+            <h3 class="panel-title">Eligibility &amp; Allowlist Check</h3>
+            <p class="panel-sub">
+              {detail.allowlistCount > 0
+                ? `${detail.allowlistCount} address${detail.allowlistCount === 1 ? "" : "es"} on allowlist.`
+                : "Public drop — no allowlist restrictions."}
+            </p>
+          </div>
+        </div>
+
+        <div class="elig-row">
+          <input
+            type="text"
+            class="field-input mono"
+            placeholder="o1… wallet address"
+            bind:value={eligibilityAddress}
+            data-testid="drop-eligibility-input"
+          />
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            data-testid="drop-eligibility-btn"
+            disabled={eligibilityLoading || !eligibilityAddress.trim()}
+            onclick={() => void handleCheckEligibility()}
+          >
+            {eligibilityLoading ? "Checking…" : "Check"}
+          </button>
+        </div>
+
+        {#if eligibility}
+          <div class="elig-card" data-testid="drop-eligibility-result">
+            <div class="elig-head">
+              <span class={eligibility.canBuyNow ? "pill pill-ok" : "pill pill-warn"}>
+                {eligibility.canBuyNow ? "Eligible to Buy" : "Cannot Buy Now"}
+              </span>
+              {#if eligibility.isAllowlisted}
+                <span class="pill pill-accent">Allowlisted</span>
+              {/if}
+            </div>
+            <dl class="kv-list">
+              <div class="kv-row">
+                <dt>Purchased</dt>
+                <dd class="mono">{eligibility.purchasedCount}</dd>
+              </div>
+              <div class="kv-row">
+                <dt>Remaining allowance</dt>
+                <dd class="mono">
+                  {eligibility.remainingAllowance === null
+                    ? "Unlimited"
+                    : eligibility.remainingAllowance}
+                </dd>
+              </div>
+              <div class="kv-row">
+                <dt>Effective price</dt>
+                <dd class="mono">{formatDropPriceLabel(eligibility.effectivePriceMicronoid)}</dd>
+              </div>
+            </dl>
+            {#if eligibility.reason}
+              <p class="elig-reason">{eligibility.reason}</p>
+            {/if}
+          </div>
+        {/if}
+
+        <div class="divider"></div>
+
+        <h3 class="panel-title">Recent Activity</h3>
+        {#if detail.activity.length === 0}
+          <p class="panel-sub">No activity recorded yet.</p>
+        {:else}
+          <ul class="activity-list" data-testid="drop-activity-list">
+            {#each detail.activity.slice(0, 12) as item (item.id)}
+              <li class="activity-row">
+                <span class="activity-type">{formatActivityLabel(item.type)}</span>
+                {#if item.serial}
+                  <span class="mono">#{item.serial}</span>
+                {/if}
+                {#if item.priceMicronoid}
+                  <span class="mono accent">{formatNoidCompact(item.priceMicronoid)} NOID</span>
+                {/if}
+                <span class="activity-time mono">
+                  {new Date(item.createdAt).toLocaleTimeString()}
+                </span>
+              </li>
+            {/each}
+          </ul>
+        {/if}
+      </section>
+    </div>
+
+    <!-- Creator Manager -->
+    <section class="panel-card" aria-label="Creator manager" data-testid="drop-creator-manager">
+      <div class="panel-head">
+        <div>
+          <h3 class="panel-title">Creator Manager</h3>
+          <p class="panel-sub">
+            Authenticated via per-collection <span class="mono">X-Creator-Token</span> (SHA-256
+            hashed on server).
+          </p>
+        </div>
+        <div class="btn-row">
+          {#if creatorToken}
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              onclick={() => (managerOpen = !managerOpen)}
+            >
+              {managerOpen ? "Collapse" : "Open Manager"}
+            </button>
+            <button
+              type="button"
+              class="btn btn-danger-ghost btn-sm"
+              onclick={handleForgetCreatorToken}
+            >
+              Forget Token
+            </button>
+          {/if}
+        </div>
+      </div>
+
+      {#if !creatorToken}
+        <div class="token-row">
+          <input
+            type="password"
+            class="field-input mono"
+            placeholder="Paste creator management token"
+            bind:value={creatorTokenInput}
+            data-testid="drop-creator-token-input"
+            disabled={creatorTokenBusy}
+          />
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            data-testid="drop-creator-token-save-btn"
+            disabled={creatorTokenBusy || !creatorTokenInput.trim()}
+            onclick={() => void handleSaveCreatorToken()}
+          >
+            {creatorTokenBusy ? "Verifying…" : "Unlock Manager"}
+          </button>
+        </div>
+        {#if creatorTokenError}
+          <p class="inline-err" role="alert" data-testid="drop-creator-token-error">
+            {creatorTokenError}
+          </p>
+        {/if}
+      {:else if managerOpen}
+        <div class="manager-grid">
+          <label class="field">
+            <span>Collection Name</span>
+            <input type="text" class="field-input" bind:value={editName} data-testid="drop-manager-name" />
+          </label>
+          <label class="field">
+            <span>Website (HTTPS, optional)</span>
+            <input type="url" class="field-input mono" bind:value={editWebsite} data-testid="drop-manager-website" />
+          </label>
+          <label class="field field-span-full">
+            <span>Description (optional)</span>
+            <textarea class="field-input" rows="2" bind:value={editDescription} data-testid="drop-manager-description"></textarea>
+          </label>
+          <label class="field">
+            <span>Mint Price (NOID, min 0.000001)</span>
+            <input type="text" class="field-input mono" bind:value={editPriceNoid} data-testid="drop-manager-price" />
+          </label>
+          <label class="field">
+            <span>Listing Strategy</span>
+            <select class="field-input" bind:value={editListingStrategy}>
+              <option value="list_now">List Now (UI-gated)</option>
+              <option value="list_when_live">List When Live (strict)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Start Time (UTC)</span>
+            <input type="datetime-local" class="field-input mono" bind:value={editStartAt} />
+          </label>
+          <label class="field">
+            <span>End Time (UTC)</span>
+            <input type="datetime-local" class="field-input mono" bind:value={editEndAt} />
+          </label>
+          <label class="field">
+            <span>Max per Address (blank = unlimited)</span>
+            <input type="number" class="field-input mono" min="1" bind:value={editMaxPerAddress} />
+          </label>
+          <label class="field">
+            <span>Max per Tx (1–128)</span>
+            <input type="number" class="field-input mono" min="1" max="128" bind:value={editMaxPerTx} />
+          </label>
+          <label class="field">
+            <span>Start Height (optional)</span>
+            <input type="number" class="field-input mono" min="1" bind:value={editStartHeight} />
+          </label>
+          <label class="field">
+            <span>End Height (optional)</span>
+            <input type="number" class="field-input mono" min="1" bind:value={editEndHeight} />
+          </label>
+          <label class="checkbox-field">
+            <input type="checkbox" bind:checked={editAllowlistEnabled} />
+            <span>Enable Allowlist phase</span>
+          </label>
+          <label class="checkbox-field">
+            <input type="checkbox" bind:checked={editPublished} />
+            <span>Published in Drops directory</span>
+          </label>
+          {#if editAllowlistEnabled}
+            <label class="field">
+              <span>Allowlist Start (UTC)</span>
+              <input type="datetime-local" class="field-input mono" bind:value={editAllowlistStartAt} />
+            </label>
+            <label class="field">
+              <span>Allowlist Price (NOID, optional)</span>
+              <input type="text" class="field-input mono" bind:value={editAllowlistPriceNoid} />
+            </label>
+          {/if}
+        </div>
+
+        <div class="btn-row">
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            data-testid="drop-manager-save-btn"
+            disabled={managerSaving}
+            onclick={() => void handleSaveManagerSettings()}
+          >
+            {managerSaving ? "Saving…" : "Save Settings"}
+          </button>
+          <label class="inline-offset">
+            <span class="mono">List expiry +blocks:</span>
+            <input
+              type="number"
+              class="field-input mono tiny-input"
+              min="10"
+              bind:value={listExpiryOffset}
+            />
+          </label>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="allowlist-editor">
+          <div class="panel-head">
+            <span class="panel-sub">Allowlist CSV (`o1...` or `o1...,maxAllocation`)</span>
+            <div class="btn-row">
+              <select class="field-input tiny-select" bind:value={allowlistMode}>
+                <option value="replace">Replace</option>
+                <option value="merge">Merge</option>
+              </select>
+              <button
+                type="button"
+                class="btn btn-ghost btn-sm"
+                disabled={allowlistLoading}
+                onclick={() => void handleLoadAllowlist()}
+              >
+                Load Current
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary btn-sm"
+                disabled={allowlistLoading}
+                onclick={() => void handleSaveAllowlist()}
+              >
+                Save Allowlist
+              </button>
+            </div>
+          </div>
+          <textarea
+            class="field-input mono allowlist-textarea"
+            rows="3"
+            placeholder="o1alice...,2"
+            bind:value={allowlistText}
+            data-testid="drop-manager-allowlist-textarea"
+          ></textarea>
+          {#if allowlistPreview}
+            <p class="panel-sub mono">
+              {allowlistPreview.entries.length} valid
+              {#if allowlistPreview.duplicateCount > 0}
+                · {allowlistPreview.duplicateCount} dup skipped
+              {/if}
+              {#if allowlistPreview.invalidLines.length > 0}
+                · <span class="err-inline">{allowlistPreview.invalidLines.length} invalid (line {allowlistPreview.invalidLines[0]?.line})</span>
+              {/if}
+            </p>
+          {/if}
+        </div>
+      {/if}
+    </section>
+
+    <!-- Trait Filters & Editions Grid -->
+    <section class="panel-card" aria-label="Collection editions">
+      <div class="panel-head">
+        <div>
+          <h3 class="panel-title">Editions ({filteredEditions.length} / {detail.editions.length})</h3>
+          <p class="panel-sub">Filter by status or trait rarity. Select listed items to buy.</p>
+        </div>
+        <div class="btn-row">
+          <select class="field-input tiny-select" bind:value={statusFilter} data-testid="drop-edition-status-filter">
+            <option value="all">All Status</option>
+            <option value="listed">Listed</option>
+            <option value="sold">Sold</option>
+            <option value="unlisted">Unlisted</option>
+            <option value="cancelled">Cancelled</option>
+          </select>
+          <select class="field-input tiny-select" bind:value={editionSort} data-testid="drop-edition-sort">
+            <option value="serial">Sort: Serial</option>
+            <option value="rarity">Sort: Rarity Rank</option>
+            <option value="price">Sort: Price</option>
+          </select>
+          {#if hasActiveFilters}
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm"
+              data-testid="drop-reset-filters-btn"
+              onclick={resetEditionFilters}
+            >
+              Reset Filters
+            </button>
+          {/if}
+        </div>
+      </div>
+
+      {#if traitFilterGroups.length > 0}
+        <div class="trait-filters" data-testid="drop-trait-filters">
+          {#each traitFilterGroups as trait (trait.traitType)}
+            <div class="trait-group">
+              <span class="trait-type">{trait.traitType}</span>
+              <div class="trait-chips">
+                {#each trait.values as v (v.value)}
+                  <button
+                    type="button"
+                    class={["trait-chip", { active: v.activeChip }]}
+                    aria-pressed={v.activeChip}
+                    data-testid={v.testId}
+                    onclick={() => toggleTraitFilter(trait.traitType, v.value)}
+                  >
+                    <span>{v.value}</span>
+                    <span class="mono chip-pct">{v.percent.toFixed(0)}%</span>
+                  </button>
+                {/each}
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      {#if filteredEditions.length === 0}
+        <p class="panel-sub">No editions match the active filters.</p>
+      {:else}
+        <div class="editions-grid" data-testid="drop-editions-grid">
+          {#each editionCards as { ed, isSelected, reservedNow } (ed.serial)}
+            <article
+              class={["edition-card", { selected: isSelected }]}
+              data-testid="drop-edition-card"
+              data-serial={ed.serial}
+              data-edition-status={ed.status}
+            >
+              <div class="edition-media">
+                {#if ed.imageHash}
+                  <img
+                    src={getMediaImageUrl(ed.imageHash)}
+                    alt={ed.name ?? `Edition #${ed.serial}`}
+                    loading="lazy"
+                  />
+                {:else}
+                  <div class="edition-placeholder mono">#{ed.serial}</div>
+                {/if}
+                <span class="serial-badge mono">#{ed.serial}</span>
+                {#if ed.rarityRank}
+                  <span class="rank-badge mono">Rank #{ed.rarityRank}</span>
+                {/if}
+              </div>
+
+              <div class="edition-body">
+                <div class="edition-head">
+                  <span class="edition-name">{ed.name ?? `${drop.name} #${ed.serial}`}</span>
+                  <span class={reservedNow && ed.status === "listed" ? "pill pill-warn" : editionStatusClass(ed.status)}>
+                    {reservedNow && ed.status === "listed" ? "reserved" : ed.status}
+                  </span>
+                </div>
+
+                {#if ed.attributes.length > 0}
+                  <div class="ed-traits">
+                    {#each ed.attributes as attr (attr.trait_type)}
+                      <span class="ed-trait-tag" title={`${attr.trait_type}: ${attr.value}`}>
+                        {attr.value}
+                      </span>
+                    {/each}
+                  </div>
+                {/if}
+
+                <div class="edition-price mono">
+                  {ed.status === "sold" && ed.soldPriceMicronoid
+                    ? `Sold ${formatNoidCompact(ed.soldPriceMicronoid)} NOID`
+                    : ed.askMicronoid
+                      ? formatDropPriceShort(ed.askMicronoid)
+                      : formatDropPriceShort(effectivePriceMicronoid)}
+                </div>
+
+                <div class="edition-actions">
+                  {#if ed.status === "listed" && !isEditionReservedByOther(ed)}
+                    <button
+                      type="button"
+                      class={["btn btn-xs", isSelected ? "btn-primary" : "btn-ghost"]}
+                      data-testid={`drop-select-edition-${ed.serial}`}
+                      onclick={() => toggleSerialSelection(ed.serial)}
+                    >
+                      {isSelected ? "Selected" : "Select"}
+                    </button>
+                  {/if}
+
+                  {#if creatorToken && (ed.status === "unlisted" || ed.status === "cancelled")}
+                    <button
+                      type="button"
+                      class="btn btn-xs btn-ghost"
+                      data-testid={`drop-creator-list-${ed.serial}`}
+                      disabled={!wallet || creatorActionBusy === ed.serial}
+                      onclick={() => void handleCreatorListEdition(ed)}
+                    >
+                      {creatorActionBusy === ed.serial ? "Listing…" : "List"}
+                    </button>
+                  {/if}
+
+                  {#if creatorToken && ed.status === "listed"}
+                    <button
+                      type="button"
+                      class="btn btn-xs btn-danger-ghost"
+                      data-testid={`drop-creator-cancel-${ed.serial}`}
+                      disabled={!wallet || creatorActionBusy === ed.serial}
+                      onclick={() => void handleCreatorCancelListing(ed)}
+                    >
+                      {creatorActionBusy === ed.serial ? "Cancelling…" : "Cancel"}
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            </article>
+          {/each}
+        </div>
+      {/if}
+    </section>
+  {/if}
+</div>
+
+<style>
+  .detail-root {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .detail-nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+  }
+
+  .nav-actions,
+  .btn-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    flex-wrap: wrap;
+  }
+
+  .btn-sm {
+    min-height: 2rem;
+    padding: 0 0.72rem;
+    font-size: 0.8rem;
+  }
+
+  .btn-xs {
+    min-height: 1.65rem;
+    padding: 0 0.5rem;
+    font-size: 0.72rem;
+  }
+
+  .btn-danger-ghost {
+    background: transparent;
+    border-color: var(--err-border);
+    color: #fca5a5;
+  }
+
+  .status-bar {
+    padding: 0.55rem 0.8rem;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface);
+    font-size: 0.82rem;
+  }
+
+  .status-bar.tone-ok {
+    border-color: var(--ok-border);
+    background: var(--ok-dim);
+    color: #86efac;
+  }
+
+  .status-bar.tone-warn {
+    border-color: var(--warn-border);
+    background: var(--warn-dim);
+    color: var(--accent-strong);
+  }
+
+  .status-bar.tone-err {
+    border-color: var(--err-border);
+    background: var(--err-dim);
+    color: #fca5a5;
+  }
+
+  .hero-card {
+    display: grid;
+    grid-template-columns: minmax(220px, 320px) minmax(0, 1fr);
+    gap: 1.25rem;
+    padding: 1.2rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+  }
+
+  .hero-media {
+    aspect-ratio: 1 / 1;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border-strong);
+    overflow: hidden;
+    background: var(--surface-inset);
+  }
+
+  .hero-img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    image-rendering: pixelated;
+  }
+
+  .hero-placeholder {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .hero-copy {
+    display: flex;
+    flex-direction: column;
+    gap: 0.7rem;
+    min-width: 0;
+  }
+
+  .hero-badges {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
+
+  .pill-info {
+    background: var(--info-dim);
+    border-color: var(--info-border);
+    color: #7dd3fc;
+  }
+
+  .hero-title {
+    margin: 0;
+    font-size: 1.4rem;
+    font-weight: 660;
+    letter-spacing: -0.02em;
+  }
+
+  .hero-desc {
+    margin: 0;
+    font-size: 0.88rem;
+    color: var(--text-muted);
+    line-height: 1.5;
+  }
+
+  .hero-meta {
+    display: flex;
+    gap: 0.8rem;
+    flex-wrap: wrap;
+    font-size: 0.74rem;
+    color: var(--text-subtle);
+  }
+
+  .progress-block {
+    display: flex;
+    flex-direction: column;
+    gap: 0.28rem;
+  }
+
+  .progress-meta,
+  .progress-sub {
+    display: flex;
+    justify-content: space-between;
+    gap: 0.6rem;
+    flex-wrap: wrap;
+    font-size: 0.75rem;
+    color: var(--text-muted);
+  }
+
+  .progress-sub {
+    justify-content: flex-start;
+    gap: 0.25rem 0.75rem;
+    font-size: 0.7rem;
+    color: var(--text-subtle);
+  }
+
+  .progress-sub span {
+    white-space: nowrap;
+  }
+
+  .progress-track {
+    position: relative;
+    height: 10px;
+    border-radius: 999px;
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+
+  .progress-minted {
+    position: absolute;
+    inset: 0 auto 0 0;
+    background: rgba(56, 189, 248, 0.25);
+  }
+
+  .progress-sold {
+    position: absolute;
+    inset: 0 auto 0 0;
+    background: var(--accent);
+    border-radius: 999px;
+  }
+
+  .progress-sold.done {
+    background: var(--ok);
+  }
+
+  .countdown-box {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    padding: 0.5rem 0.75rem;
+    border-radius: var(--radius-sm);
+    background: var(--surface-elevated);
+    border: 1px solid var(--accent-border);
+    font-size: 0.84rem;
+  }
+
+  .countdown-box strong {
+    color: var(--accent-strong);
+  }
+
+  .cost-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    padding: 0.65rem 0.8rem;
+    border-radius: var(--radius-sm);
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+    font-size: 0.8rem;
+  }
+
+  .cost-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 0.2rem 0.75rem;
+    color: var(--text-muted);
+  }
+
+  .cost-row .mono {
+    white-space: nowrap;
+    margin-left: auto;
+  }
+
+  .cost-row.total {
+    padding-top: 0.3rem;
+    border-top: 1px solid var(--border);
+    color: var(--text);
+    font-weight: 600;
+  }
+
+  .hero-cta-row {
+    display: flex;
+    align-items: center;
+    gap: 0.8rem;
+    flex-wrap: wrap;
+    margin-top: auto;
+  }
+
+  .soft-cap-note {
+    font-size: 0.74rem;
+    color: var(--text-subtle);
+  }
+
+  .two-col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1rem;
+  }
+
+  .panel-card {
+    display: flex;
+    flex-direction: column;
+    gap: 0.8rem;
+    padding: 1.1rem;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+  }
+
+  .error-panel {
+    border-color: var(--err-border);
+    background: var(--err-dim);
+    color: #fca5a5;
+  }
+
+  .panel-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+  }
+
+  .panel-title {
+    margin: 0;
+    font-size: 0.98rem;
+    font-weight: 620;
+  }
+
+  .panel-sub {
+    margin: 0.15rem 0 0;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+  }
+
+  .wallet-fields,
+  .checkout-fields {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+
+  .field-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 100px;
+    gap: 0.5rem;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.76rem;
+    color: var(--text-muted);
+  }
+
+  .field-input {
+    width: 100%;
+    min-height: 2.05rem;
+    padding: 0.35rem 0.6rem;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-inset);
+    color: var(--text);
+    font-size: 0.82rem;
+  }
+
+  .tiny-select {
+    width: auto;
+    min-height: 2rem;
+  }
+
+  .tiny-input {
+    width: 90px;
+    min-height: 1.9rem;
+  }
+
+  .inline-offset {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.74rem;
+    color: var(--text-muted);
+  }
+
+  .inline-err {
+    margin: 0;
+    font-size: 0.78rem;
+    color: #fca5a5;
+  }
+
+  .addr-pill {
+    padding: 0.38rem 0.58rem;
+    border-radius: var(--radius-sm);
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+    font-size: 0.72rem;
+    color: var(--text);
+    word-break: break-all;
+  }
+
+  .divider {
+    height: 1px;
+    background: var(--border);
+  }
+
+  .selected-row,
+  .checkout-total {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    font-size: 0.8rem;
+  }
+
+  .reserve-note {
+    margin: 0;
+    font-size: 0.72rem;
+    color: var(--accent-strong);
+  }
+
+  .progress-log {
+    margin: 0;
+    padding: 0.55rem 0.75rem 0.55rem 1.45rem;
+    border-radius: var(--radius-sm);
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+
+  .elig-row,
+  .token-row {
+    display: flex;
+    gap: 0.5rem;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+
+  .elig-row .field-input,
+  .token-row .field-input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .field-span-full {
+    grid-column: 1 / -1;
+  }
+
+  .err-inline {
+    color: #fca5a5;
+  }
+
+  .elig-card {
+    padding: 0.7rem;
+    border-radius: var(--radius-sm);
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .elig-head {
+    display: flex;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
+
+  .kv-list {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+
+  .kv-row {
+    display: flex;
+    justify-content: space-between;
+    gap: 0.5rem;
+    font-size: 0.78rem;
+  }
+
+  .kv-row dt {
+    color: var(--text-muted);
+  }
+
+  .kv-row dd {
+    margin: 0;
+  }
+
+  .elig-reason {
+    margin: 0;
+    font-size: 0.75rem;
+    color: var(--accent-strong);
+  }
+
+  .activity-list {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+
+  .activity-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.76rem;
+    color: var(--text-muted);
+    padding: 0.35rem 0.5rem;
+    border-radius: 4px;
+    background: var(--surface-inset);
+  }
+
+  .activity-type {
+    text-transform: capitalize;
+    color: var(--text);
+  }
+
+  .accent {
+    color: var(--accent-strong);
+  }
+
+  .activity-time {
+    margin-left: auto;
+    font-size: 0.7rem;
+    color: var(--text-subtle);
+  }
+
+  .manager-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+    gap: 0.6rem;
+  }
+
+  .checkbox-field {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+  }
+
+  .allowlist-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .allowlist-textarea {
+    resize: vertical;
+  }
+
+  .trait-filters {
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    padding: 0.7rem;
+    border-radius: var(--radius-sm);
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+  }
+
+  .trait-group {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+
+  .trait-type {
+    font-size: 0.72rem;
+    font-weight: 600;
+    color: var(--text-subtle);
+    min-width: 96px;
+  }
+
+  .trait-chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+  }
+
+  .trait-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    padding: 0.18rem 0.5rem;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--surface-elevated);
+    color: var(--text-muted);
+    font-size: 0.72rem;
+    cursor: pointer;
+  }
+
+  .trait-chip.active {
+    border-color: var(--accent);
+    background: var(--accent-dim);
+    color: var(--accent-strong);
+  }
+
+  .chip-pct {
+    opacity: 0.75;
+  }
+
+  .editions-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 195px), 1fr));
+    gap: 0.75rem;
+  }
+
+  .edition-card {
+    display: flex;
+    flex-direction: column;
+    background: var(--surface-elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    overflow: hidden;
+  }
+
+  .edition-card.selected {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 1px var(--accent);
+  }
+
+  .edition-media {
+    position: relative;
+    aspect-ratio: 1 / 1;
+    background: var(--surface-inset);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .edition-media img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+    image-rendering: pixelated;
+  }
+
+  .edition-placeholder {
+    width: 100%;
+    height: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-subtle);
+  }
+
+  .serial-badge,
+  .rank-badge {
+    position: absolute;
+    top: 0.4rem;
+    padding: 0.12rem 0.38rem;
+    border-radius: 4px;
+    background: rgba(11, 13, 16, 0.84);
+    border: 1px solid var(--border-strong);
+    font-size: 0.68rem;
+  }
+
+  .serial-badge {
+    left: 0.4rem;
+    color: var(--text);
+  }
+
+  .rank-badge {
+    right: 0.4rem;
+    color: var(--accent-strong);
+  }
+
+  .edition-body {
+    padding: 0.62rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    flex: 1;
+  }
+
+  .edition-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.35rem;
+  }
+
+  .edition-name {
+    font-size: 0.8rem;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .ed-traits {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.2rem;
+  }
+
+  .ed-trait-tag {
+    padding: 0.08rem 0.34rem;
+    border-radius: 3px;
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+    font-size: 0.66rem;
+    color: var(--text-muted);
+  }
+
+  .edition-price {
+    font-size: 0.78rem;
+    color: var(--accent-strong);
+    font-weight: 600;
+  }
+
+  .edition-actions {
+    margin-top: auto;
+    display: flex;
+    gap: 0.3rem;
+    flex-wrap: wrap;
+  }
+
+  @media (max-width: 860px) {
+    .hero-card,
+    .two-col {
+      grid-template-columns: 1fr;
+    }
+
+    .hero-media {
+      max-width: 320px;
+    }
+  }
+</style>

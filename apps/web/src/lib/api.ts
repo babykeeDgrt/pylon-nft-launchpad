@@ -1,15 +1,41 @@
 import {
   classifyRpcError,
   type ClassifiedRpcError,
+  type ConfirmListingChangePayload,
+  type ConfirmPurchasePayload,
+  type DropAllowlistEntry,
+  type DropDetailResponse,
+  type DropEditionRecord,
+  type DropPhase,
+  type DropSummary,
+  type DropsListResponse,
   type HealthResponse,
   type JsonRpcId,
   type JsonRpcRequest,
   type MediaPublishRequest,
   type MediaPublishResponse,
+  type RegisterDropPayload,
+  type ReserveEditionsPayload,
+  type ReserveEditionsResponse,
+  type UpdateAllowlistPayload,
+  type UpdateDropPayload,
+  type UpsertEditionsPayload,
 } from "@pylon-launchpad/shared";
 import { RpcClientError } from "./launch/rpc";
 
 const RETRYABLE_MEDIA_STATUSES = new Set([429, 502, 503, 504]);
+
+export class DropsApiError extends Error {
+  readonly status: number;
+  readonly body: unknown;
+
+  constructor(message: string, status: number, body: unknown = null) {
+    super(message);
+    this.name = "DropsApiError";
+    this.status = status;
+    this.body = body;
+  }
+}
 
 export class MediaPublishHttpError extends Error {
   readonly status: number;
@@ -215,4 +241,288 @@ export function getMediaMetadataUrl(hash: string): string {
  */
 export function getMediaImageUrl(hash: string): string {
   return `/api/media/images/${encodeURIComponent(hash.trim().toLowerCase())}.png`;
+}
+
+// --- Drops Registry API (proxied via Hono; zero Supabase keys in browser) ---
+
+async function requestDropsJson<T>(
+  url: string,
+  init: RequestInit,
+  fetchImpl: typeof fetch = fetch,
+): Promise<T> {
+  const response = await fetchImpl(url, init);
+  const body = await readJsonSafe(response);
+  if (!response.ok) {
+    const message =
+      isRecord(body) && typeof body.error === "string"
+        ? body.error
+        : isRecord(body) && typeof body.message === "string"
+          ? body.message
+          : `Drops API request failed with HTTP ${response.status}`;
+    throw new DropsApiError(message, response.status, body);
+  }
+  return body as T;
+}
+
+export async function listDrops(
+  options: {
+    phase?: DropPhase | "all";
+    search?: string;
+    sort?: string;
+  } = {},
+  fetchImpl: typeof fetch = fetch,
+): Promise<DropsListResponse> {
+  const params = new URLSearchParams();
+  if (options.phase && options.phase !== "all") {
+    params.set("phase", options.phase);
+  }
+  if (options.search && options.search.trim()) {
+    params.set("search", options.search.trim());
+  }
+  if (options.sort && options.sort.trim()) {
+    params.set("sort", options.sort.trim());
+  }
+  const query = params.toString();
+  const url = query ? `/api/drops?${query}` : "/api/drops";
+  return requestDropsJson<DropsListResponse>(
+    url,
+    {
+      method: "GET",
+      headers: { Accept: "application/json" },
+    },
+    fetchImpl,
+  );
+}
+
+export async function getDropDetail(
+  collectionId: string,
+  address?: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<DropDetailResponse> {
+  const cleanId = encodeURIComponent(collectionId.trim().toLowerCase());
+  const params = new URLSearchParams();
+  if (address && address.trim()) {
+    params.set("address", address.trim());
+  }
+  const query = params.toString();
+  const url = query ? `/api/drops/${cleanId}?${query}` : `/api/drops/${cleanId}`;
+  return requestDropsJson<DropDetailResponse>(
+    url,
+    {
+      method: "GET",
+      headers: { Accept: "application/json" },
+    },
+    fetchImpl,
+  );
+}
+
+export async function registerDrop(
+  payload: RegisterDropPayload,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{
+  drop: DropSummary;
+  creatorToken: string;
+  editions?: DropEditionRecord[];
+  allowlistCount?: number;
+}> {
+  return requestDropsJson(
+    "/api/drops",
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(payload),
+    },
+    fetchImpl,
+  );
+}
+
+export async function updateDrop(
+  collectionId: string,
+  payload: UpdateDropPayload,
+  creatorToken: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ drop: DropSummary }> {
+  const cleanId = encodeURIComponent(collectionId.trim().toLowerCase());
+  return requestDropsJson(
+    `/api/drops/${cleanId}`,
+    {
+      method: "PATCH",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "X-Creator-Token": creatorToken,
+      },
+      body: JSON.stringify(payload),
+    },
+    fetchImpl,
+  );
+}
+
+export async function upsertDropEditions(
+  collectionId: string,
+  payload: UpsertEditionsPayload,
+  creatorToken: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ drop: DropSummary; editions: DropEditionRecord[] }> {
+  const cleanId = encodeURIComponent(collectionId.trim().toLowerCase());
+  return requestDropsJson(
+    `/api/drops/${cleanId}/editions`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "X-Creator-Token": creatorToken,
+      },
+      body: JSON.stringify(payload),
+    },
+    fetchImpl,
+  );
+}
+
+export async function getDropAllowlist(
+  collectionId: string,
+  creatorToken: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ entries: DropAllowlistEntry[]; count: number }> {
+  const cleanId = encodeURIComponent(collectionId.trim().toLowerCase());
+  return requestDropsJson(
+    `/api/drops/${cleanId}/allowlist`,
+    {
+      method: "GET",
+      headers: {
+        Accept: "application/json",
+        "X-Creator-Token": creatorToken,
+      },
+    },
+    fetchImpl,
+  );
+}
+
+export async function updateDropAllowlist(
+  collectionId: string,
+  payload: UpdateAllowlistPayload,
+  creatorToken: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ count: number; mode: "replace" | "merge" }> {
+  const cleanId = encodeURIComponent(collectionId.trim().toLowerCase());
+  return requestDropsJson(
+    `/api/drops/${cleanId}/allowlist`,
+    {
+      method: "PUT",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "X-Creator-Token": creatorToken,
+      },
+      body: JSON.stringify(payload),
+    },
+    fetchImpl,
+  );
+}
+
+export async function syncDrop(
+  collectionId: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{
+  drop: DropSummary;
+  syncedCount?: number;
+  serverNow?: string;
+  currentHeight?: number | null;
+}> {
+  const cleanId = encodeURIComponent(collectionId.trim().toLowerCase());
+  return requestDropsJson(
+    `/api/drops/${cleanId}/sync`,
+    {
+      method: "POST",
+      headers: { Accept: "application/json" },
+    },
+    fetchImpl,
+  );
+}
+
+export async function reserveDropEditions(
+  collectionId: string,
+  payload: ReserveEditionsPayload,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ReserveEditionsResponse> {
+  const cleanId = encodeURIComponent(collectionId.trim().toLowerCase());
+  return requestDropsJson<ReserveEditionsResponse>(
+    `/api/drops/${cleanId}/reserve`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(payload),
+    },
+    fetchImpl,
+  );
+}
+
+export async function releaseDropReservation(
+  collectionId: string,
+  reservationId: string,
+  buyerAddress?: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ ok: true }> {
+  const cleanId = encodeURIComponent(collectionId.trim().toLowerCase());
+  const cleanResId = encodeURIComponent(reservationId.trim());
+  const headers: Record<string, string> = { Accept: "application/json" };
+  const init: RequestInit = { method: "DELETE", headers };
+  if (buyerAddress && buyerAddress.trim()) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify({ buyerAddress: buyerAddress.trim() });
+  }
+  return requestDropsJson<{ ok: true }>(
+    `/api/drops/${cleanId}/reservations/${cleanResId}`,
+    init,
+    fetchImpl,
+  );
+}
+
+export async function confirmDropPurchase(
+  collectionId: string,
+  payload: ConfirmPurchasePayload,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ drop: DropSummary; edition: DropEditionRecord }> {
+  const cleanId = encodeURIComponent(collectionId.trim().toLowerCase());
+  return requestDropsJson(
+    `/api/drops/${cleanId}/confirm-purchase`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      },
+      body: JSON.stringify(payload),
+    },
+    fetchImpl,
+  );
+}
+
+export async function confirmDropListingChange(
+  collectionId: string,
+  payload: ConfirmListingChangePayload,
+  creatorToken: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<{ drop: DropSummary; edition: DropEditionRecord }> {
+  const cleanId = encodeURIComponent(collectionId.trim().toLowerCase());
+  return requestDropsJson(
+    `/api/drops/${cleanId}/confirm-listing`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "X-Creator-Token": creatorToken,
+      },
+      body: JSON.stringify(payload),
+    },
+    fetchImpl,
+  );
 }

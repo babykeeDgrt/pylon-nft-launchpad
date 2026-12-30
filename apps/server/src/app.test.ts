@@ -145,6 +145,7 @@ describe("GET /api/health", () => {
       protocolVersion: PARANO1D_PROTOCOL_VERSION,
       pylonConfigured: true,
       mediaConfigured: true,
+      dropsConfigured: false,
       mediaOrigin: TEST_MEDIA_ORIGIN,
     });
   });
@@ -167,6 +168,7 @@ describe("GET /api/health", () => {
       protocolVersion: PARANO1D_PROTOCOL_VERSION,
       pylonConfigured: false,
       mediaConfigured: false,
+      dropsConfigured: false,
     });
   });
 });

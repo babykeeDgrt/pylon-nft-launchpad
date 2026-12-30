@@ -40,6 +40,13 @@ export const MAX_PAGED_SPEND_INPUTS = 1_020;
 export const NFT_BATCH_LIMIT = 128;
 export const MAX_ADDRESS_INDEX = 99_999;
 
+export const NFT_FEE_CREDIT_MICRONOID = 100_000n;
+export const MIN_LISTING_PRICE_MICRONOID = 1n;
+export const LISTING_MAX_ASK_MICRONOID = 9_223_372_036_854_775_807n - 200_000n;
+export const DEFAULT_DROP_RESERVATION_TTL_SECONDS = 120;
+export const ESTIMATED_BLOCK_TIME_SECONDS = 10;
+export const MAX_DROP_ALLOWLIST_ENTRIES = 10_000;
+
 export const NOIDIUM_NFTS_URL = "https://noidium.com/#/nfts";
 
 export const JSON_RPC_ERROR_CODES = {
@@ -93,3 +100,50 @@ export const BLOCKED_RPC_METHODS = [
 ] as const;
 
 export type BlockedRpcMethod = (typeof BLOCKED_RPC_METHODS)[number];
+
+export const SHARED_RPC_ALLOWLIST = [
+  "paranoid_blockCount",
+  "paranoid_getChainInfo",
+  "paranoid_getBlockHash",
+  "paranoid_getBlockHeader",
+  "paranoid_getBlockHeaderByHash",
+  "paranoid_getHeaderByHeight",
+  "paranoid_getHeaderByHash",
+  "paranoid_getHistoryStepTerminal",
+  "paranoid_getSlotsByOwner",
+  "paranoid_getActiveSlotCount",
+  "paranoid_getStateInfo",
+  "paranoid_getStateMap",
+  "paranoid_getTx",
+  "paranoid_getBlock",
+  "paranoid_getBlockDetails",
+  "paranoid_getRecentTransactions",
+  "paranoid_getMiningInfo",
+  "paranoid_getPeerCount",
+  "paranoid_getNodeStatus",
+  "paranoid_estimateFee",
+  "paranoid_estimateFeeDetailed",
+  "paranoid_validateAddress",
+  "paranoid_getSlotHints",
+  "paranoid_getSlotHintsSalted",
+  "paranoid_getEpochAnchor",
+  "paranoid_getMempoolInfo",
+  "paranoid_getMempoolSize",
+  "paranoid_getMempoolStats",
+  "paranoid_getMempoolEntry",
+  "paranoid_verifyReceipt",
+  "paranoid_getNativeProtocol",
+  "paranoid_getNativeCatalog",
+  "paranoid_getNativeMarket",
+  "paranoid_getNativeHoldings",
+  "paranoid_getContractProtocol",
+  "paranoid_previewObjectCall",
+  "paranoid_createObject",
+  "paranoid_getObjectStatus",
+  "paranoid_getObjectInstances",
+  "paranoid_verifyObjectReceipt",
+  "paranoid_prepareNativeIntent",
+  "paranoid_submitTxIntent",
+] as const;
+
+export type SharedRpcAllowedMethod = (typeof SHARED_RPC_ALLOWLIST)[number];

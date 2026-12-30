@@ -82,6 +82,33 @@ export interface StubReceiptVerifyResponse {
   };
 }
 
+export interface StubCollectionRecord {
+  type: "collection";
+  collection_id: string;
+  creator: string;
+  maximum_items: string;
+  issued_items: string;
+  metadata_hash: string;
+}
+
+export interface StubListingRecord {
+  type: "listing";
+  collection_id: string;
+  serial: string;
+  seller: string;
+  ask_micronoid: string;
+  expiry_height: number;
+  metadata_hash: string;
+}
+
+export interface StubNftItemRecord {
+  type: "nft";
+  collection_id: string;
+  serial: string;
+  owner: string;
+  metadata_hash: string;
+}
+
 export interface E2eRpcStub {
   readonly url: string;
   readonly port: number;
@@ -95,6 +122,9 @@ export interface E2eRpcStub {
   readonly chainTipHeight: number;
   verifyReceipt: (receiptHex: string) => StubReceiptVerifyResponse;
   getReceiptMetadataHashes: (receiptHex: string) => string[] | null;
+  seedCollection: (record: Omit<StubCollectionRecord, "type">) => void;
+  seedListing: (record: Omit<StubListingRecord, "type">) => void;
+  seedHolding: (record: Omit<StubNftItemRecord, "type">) => void;
   close: () => Promise<void>;
 }
 
@@ -131,11 +161,17 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   res.end(JSON.stringify(payload));
 }
 
-function validatePrepareRequest(raw: unknown): {
+interface ValidatedPrepareInfo {
   action: string;
   collectionId: string | null;
   metadataHashes: string[];
-} {
+  maximumItems?: string;
+  serial?: string;
+  askMicronoid?: string;
+  expiryHeight?: number;
+}
+
+function validatePrepareRequest(raw: unknown): ValidatedPrepareInfo {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     throw { code: -32602, message: "Expected NativeWalletRequest object" };
   }
@@ -153,7 +189,12 @@ function validatePrepareRequest(raw: unknown): {
       if (typeof req.metadata_hash !== "string" || !HEX64_RE.test(req.metadata_hash)) {
         throw { code: -32602, message: "Invalid metadata_hash" };
       }
-      return { action, collectionId: null, metadataHashes: [req.metadata_hash] };
+      return {
+        action,
+        collectionId: null,
+        metadataHashes: [req.metadata_hash],
+        maximumItems: req.maximum_items,
+      };
     }
     case "mint_nfts": {
       if (typeof req.collection_id !== "string" || !HEX64_RE.test(req.collection_id)) {
@@ -190,14 +231,52 @@ function validatePrepareRequest(raw: unknown): {
       ) {
         throw { code: -32602, message: "Invalid expiry_height" };
       }
-      return { action, collectionId: req.collection_id, metadataHashes: [] };
+      return {
+        action,
+        collectionId: req.collection_id,
+        metadataHashes: [],
+        serial: req.serial,
+        askMicronoid: req.ask_micronoid,
+        expiryHeight: req.expiry_height,
+      };
+    }
+    case "buy_nft": {
+      if (typeof req.collection_id !== "string" || !HEX64_RE.test(req.collection_id)) {
+        throw { code: -32602, message: "Invalid collection_id" };
+      }
+      if (typeof req.serial !== "string" || !DECIMAL_RE.test(req.serial)) {
+        throw { code: -32602, message: "Invalid serial" };
+      }
+      return {
+        action,
+        collectionId: req.collection_id,
+        metadataHashes: [],
+        serial: req.serial,
+      };
+    }
+    case "cancel_listing": {
+      if (typeof req.collection_id !== "string" || !HEX64_RE.test(req.collection_id)) {
+        throw { code: -32602, message: "Invalid collection_id" };
+      }
+      if (typeof req.serial !== "string" || !DECIMAL_RE.test(req.serial)) {
+        throw { code: -32602, message: "Invalid serial" };
+      }
+      return {
+        action,
+        collectionId: req.collection_id,
+        metadataHashes: [],
+        serial: req.serial,
+      };
     }
     default:
       throw { code: -32602, message: `Unsupported stub action: ${action}` };
   }
 }
 
-export async function startE2eRpcStub(options: { apiKey: string }): Promise<E2eRpcStub> {
+export async function startE2eRpcStub(options: {
+  apiKey: string;
+  skipTipChangedInjection?: boolean;
+}): Promise<E2eRpcStub> {
   const fixture = readFixture();
   const realNativePlan = fixture.operation_plan.native_plan;
   const fixtureCollectionId = realNativePlan.review.collection_id;
@@ -229,33 +308,65 @@ export async function startE2eRpcStub(options: { apiKey: string }): Promise<E2eR
   ]);
   let tipBlock: ChainBlock = genesisParentBlock;
 
-  const txMap = new Map<
-    string,
-    {
-      txid: string;
-      height: number;
-      blockHash: string;
-      txIndex: number;
-      feeMicronoid: string;
-      collectionId: string | null;
-      action: string | null;
-      metadataHashes: string[];
-    }
-  >();
-  // Remember metadata hashes by receiptHex once verified via paranoid_verifyReceipt,
-  // or directly by txid (extracted by chain-helper verify-receipt).
-  const verifiedReceiptToTxid = new Map<string, string>();
+  interface ConfirmedStubTx {
+    txid: string;
+    height: number;
+    blockHash: string;
+    txIndex: number;
+    feeMicronoid: string;
+    collectionId: string | null;
+    action: string | null;
+    metadataHashes: string[];
+  }
+  const txMap = new Map<string, ConfirmedStubTx>();
+  const confirmedTxs: ConfirmedStubTx[] = [];
+  // Remember metadata hashes directly by verified receiptHex so duplicate fixture txids
+  // across blocks (e.g. create_collection at #280000 and mint_nfts at #280001) never collide.
+  const verifiedReceiptToMeta = new Map<string, string[]>();
 
   let lastPreparedAction: string | null = null;
   let lastPreparedCollectionId: string | null = null;
   let lastPreparedMetadataHashes: string[] = [];
-  let injectedTipChangedOnMint = false;
+  let lastPreparedOwner: string | null = null;
+  let lastPreparedMaxItems: string | null = null;
+  let lastPreparedSerial: string | null = null;
+  let lastPreparedAskMicronoid: string | null = null;
+  let lastPreparedExpiryHeight: number | null = null;
+  let injectedTipChangedOnMint = Boolean(options.skipTipChangedInjection);
   let tipChangedInjections = 0;
+
+  const collections = new Map<string, StubCollectionRecord>();
+  const listings = new Map<string, StubListingRecord>();
+  const holdingsByOwner = new Map<string, StubNftItemRecord[]>();
+
+  function listingKey(collectionId: string, serial: string): string {
+    return `${collectionId}:${serial}`;
+  }
+
+  function addHolding(item: StubNftItemRecord): void {
+    const existing = holdingsByOwner.get(item.owner) ?? [];
+    const filtered = existing.filter(
+      (h) => !(h.collection_id === item.collection_id && h.serial === item.serial),
+    );
+    filtered.push(item);
+    holdingsByOwner.set(item.owner, filtered);
+  }
+
+  function removeHolding(owner: string, collectionId: string, serial: string): StubNftItemRecord | null {
+    const existing = holdingsByOwner.get(owner);
+    if (!existing) return null;
+    const idx = existing.findIndex(
+      (h) => h.collection_id === collectionId && h.serial === serial,
+    );
+    if (idx === -1) return null;
+    const [removed] = existing.splice(idx, 1);
+    return removed ?? null;
+  }
 
   function verifyReceiptReal(receiptHex: string): StubReceiptVerifyResponse {
     const clean = receiptHex.trim().replace(/^0x/i, "").toLowerCase();
-    // Try every confirmed tx in the stub chain against the real Poseidon2b/bincode verifier.
-    for (const tx of txMap.values()) {
+    // Try every confirmed tx across all stub blocks against the real Poseidon2b/bincode verifier.
+    for (const tx of confirmedTxs) {
       const block = blocksByHeight.get(tx.height);
       if (!block) continue;
       const result = runChainHelper<{
@@ -274,7 +385,7 @@ export async function startE2eRpcStub(options: { apiKey: string }): Promise<E2eR
         expected_txid: tx.txid,
       });
       if (result.valid && result.txid) {
-        verifiedReceiptToTxid.set(clean, result.txid);
+        verifiedReceiptToMeta.set(clean, [...tx.metadataHashes]);
         return {
           merkle_valid: true,
           canonical: true,
@@ -435,6 +546,11 @@ export async function startE2eRpcStub(options: { apiKey: string }): Promise<E2eR
               ? fixtureCollectionId
               : validated.collectionId;
           lastPreparedMetadataHashes = [...validated.metadataHashes];
+          lastPreparedOwner = ownerRaw;
+          lastPreparedMaxItems = validated.maximumItems ?? null;
+          lastPreparedSerial = validated.serial ?? null;
+          lastPreparedAskMicronoid = validated.askMicronoid ?? null;
+          lastPreparedExpiryHeight = validated.expiryHeight ?? null;
 
           sendJson(res, 200, {
             jsonrpc: "2.0",
@@ -490,7 +606,7 @@ export async function startE2eRpcStub(options: { apiKey: string }): Promise<E2eR
           blocksByHeight.set(newBlock.height, newBlock);
           tipBlock = newBlock;
 
-          txMap.set(txInfo.logical_txid, {
+          const confirmedRecord: ConfirmedStubTx = {
             txid: txInfo.logical_txid,
             height: newBlock.height,
             blockHash: newBlock.hash,
@@ -499,7 +615,9 @@ export async function startE2eRpcStub(options: { apiKey: string }): Promise<E2eR
             action: lastPreparedAction,
             collectionId: lastPreparedCollectionId,
             metadataHashes: [...lastPreparedMetadataHashes],
-          });
+          };
+          txMap.set(txInfo.logical_txid, confirmedRecord);
+          confirmedTxs.push(confirmedRecord);
           submittedIntents.push({
             txid: txInfo.logical_txid,
             byteLength: decoded.byteLength,
@@ -509,6 +627,88 @@ export async function startE2eRpcStub(options: { apiKey: string }): Promise<E2eR
             height: newBlock.height,
             blockHash: newBlock.hash,
           });
+
+          // Update stateful catalog/listings/holdings so Drops sync reflects confirmed intents.
+          if (lastPreparedAction === "create_collection" && lastPreparedCollectionId && lastPreparedOwner) {
+            collections.set(lastPreparedCollectionId, {
+              type: "collection",
+              collection_id: lastPreparedCollectionId,
+              creator: lastPreparedOwner,
+              maximum_items: lastPreparedMaxItems ?? "0",
+              issued_items: "0",
+              metadata_hash: lastPreparedMetadataHashes[0] ?? "0".repeat(64),
+            });
+          } else if (lastPreparedAction === "mint_nfts" && lastPreparedCollectionId && lastPreparedOwner) {
+            const col = collections.get(lastPreparedCollectionId);
+            const startSerial = col ? Number(col.issued_items) + 1 : 1;
+            lastPreparedMetadataHashes.forEach((metaHash, idx) => {
+              addHolding({
+                type: "nft",
+                collection_id: lastPreparedCollectionId!,
+                serial: String(startSerial + idx),
+                owner: lastPreparedOwner!,
+                metadata_hash: metaHash,
+              });
+            });
+            if (col) {
+              col.issued_items = String(Number(col.issued_items) + lastPreparedMetadataHashes.length);
+            }
+          } else if (
+            lastPreparedAction === "list_nft" &&
+            lastPreparedCollectionId &&
+            lastPreparedOwner &&
+            lastPreparedSerial &&
+            lastPreparedAskMicronoid &&
+            lastPreparedExpiryHeight
+          ) {
+            const held = removeHolding(lastPreparedOwner, lastPreparedCollectionId, lastPreparedSerial);
+            listings.set(listingKey(lastPreparedCollectionId, lastPreparedSerial), {
+              type: "listing",
+              collection_id: lastPreparedCollectionId,
+              serial: lastPreparedSerial,
+              seller: lastPreparedOwner,
+              ask_micronoid: lastPreparedAskMicronoid,
+              expiry_height: lastPreparedExpiryHeight,
+              metadata_hash: held?.metadata_hash ?? "0".repeat(64),
+            });
+          } else if (
+            lastPreparedAction === "buy_nft" &&
+            lastPreparedCollectionId &&
+            lastPreparedOwner &&
+            lastPreparedSerial
+          ) {
+            const key = listingKey(lastPreparedCollectionId, lastPreparedSerial);
+            const listing = listings.get(key);
+            if (listing) {
+              listings.delete(key);
+              addHolding({
+                type: "nft",
+                collection_id: lastPreparedCollectionId,
+                serial: lastPreparedSerial,
+                owner: lastPreparedOwner,
+                metadata_hash: listing.metadata_hash,
+              });
+            }
+          } else if (
+            lastPreparedAction === "cancel_listing" &&
+            lastPreparedCollectionId &&
+            lastPreparedOwner &&
+            lastPreparedSerial
+          ) {
+            const key = listingKey(lastPreparedCollectionId, lastPreparedSerial);
+            const listing = listings.get(key);
+            if (listing) {
+              listings.delete(key);
+              addHolding({
+                type: "nft",
+                collection_id: lastPreparedCollectionId,
+                serial: lastPreparedSerial,
+                owner: listing.seller,
+                metadata_hash: listing.metadata_hash,
+              });
+            }
+          }
+
           sendJson(res, 200, { jsonrpc: "2.0", id, result: txInfo.logical_txid });
           return;
         }
@@ -634,7 +834,35 @@ export async function startE2eRpcStub(options: { apiKey: string }): Promise<E2eR
           sendJson(res, 200, { jsonrpc: "2.0", id, result: [] });
           return;
 
-        case "paranoid_getNativeHoldings":
+        case "paranoid_getContractProtocol":
+          sendJson(res, 200, {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              next_block_time_seconds: 10,
+              tip_height: tipBlock.height,
+            },
+          });
+          return;
+
+        case "paranoid_getNativeCatalog": {
+          const [kind, cursorRaw, limitRaw] = params;
+          if (kind !== "collections" && kind !== "nft_listings" && kind !== "markets") {
+            throw { code: -32602, message: `Invalid catalog kind: ${String(kind)}` };
+          }
+          const limit = Math.max(1, Math.min(64, Number(limitRaw ?? 64) || 64));
+          const offset =
+            typeof cursorRaw === "string" && /^\d+$/.test(cursorRaw)
+              ? Number.parseInt(cursorRaw, 10)
+              : 0;
+          const allItems =
+            kind === "collections"
+              ? [...collections.values()]
+              : kind === "nft_listings"
+                ? [...listings.values()]
+                : [];
+          const page = allItems.slice(offset, offset + limit);
+          const next = offset + limit < allItems.length ? String(offset + limit) : null;
           sendJson(res, 200, {
             jsonrpc: "2.0",
             id,
@@ -642,11 +870,29 @@ export async function startE2eRpcStub(options: { apiKey: string }): Promise<E2eR
               height: tipBlock.height,
               block_hash: tipBlock.hash,
               state_root: STUB_STATE_ROOT,
-              items: [],
+              items: page,
+              next,
+            },
+          });
+          return;
+        }
+
+        case "paranoid_getNativeHoldings": {
+          const owner = typeof params[0] === "string" ? params[0] : "";
+          const items = holdingsByOwner.get(owner) ?? [];
+          sendJson(res, 200, {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              height: tipBlock.height,
+              block_hash: tipBlock.hash,
+              state_root: STUB_STATE_ROOT,
+              items,
               next: null,
             },
           });
           return;
+        }
 
         default:
           sendJson(res, 200, {
@@ -695,12 +941,24 @@ export async function startE2eRpcStub(options: { apiKey: string }): Promise<E2eR
     verifyReceipt: verifyReceiptReal,
     getReceiptMetadataHashes: (receiptHex: string) => {
       const clean = receiptHex.trim().replace(/^0x/i, "").toLowerCase();
-      let txid = verifiedReceiptToTxid.get(clean);
-      if (!txid) {
+      let hashes = verifiedReceiptToMeta.get(clean);
+      if (!hashes) {
         verifyReceiptReal(clean);
-        txid = verifiedReceiptToTxid.get(clean);
+        hashes = verifiedReceiptToMeta.get(clean);
       }
-      return txid ? (txMap.get(txid)?.metadataHashes ?? null) : null;
+      return hashes ?? null;
+    },
+    seedCollection: (record) => {
+      collections.set(record.collection_id, { type: "collection", ...record });
+    },
+    seedListing: (record) => {
+      listings.set(listingKey(record.collection_id, record.serial), {
+        type: "listing",
+        ...record,
+      });
+    },
+    seedHolding: (record) => {
+      addHolding({ type: "nft", ...record });
     },
     close: () =>
       new Promise<void>((resolve, reject) => {

@@ -58,6 +58,7 @@ export interface HealthResponse {
   pylonConfigured: boolean;
   mediaConfigured: boolean;
   mediaOrigin?: string;
+  dropsConfigured?: boolean;
 }
 
 // --- Native parano1d-media Service Contracts ---

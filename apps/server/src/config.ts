@@ -18,6 +18,9 @@ export interface ServerConfig {
   mediaConfigError: string | null;
   allowedWebOrigin: string;
   rpcTimeoutMs: number;
+  supabaseUrl?: string;
+  supabasePublishableKey?: string;
+  supabaseSecretKey?: string;
 }
 
 function parseDotEnvLine(line: string): [string, string] | null {
@@ -101,6 +104,26 @@ function parsePositiveInt(raw: string | undefined, fallback: number, max?: numbe
   return parsed;
 }
 
+export function normalizeSupabaseUrl(raw: string | undefined): string {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) {
+    return "";
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const isLoopback = parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost";
+    if (parsed.protocol !== "https:" && !(isLoopback && parsed.protocol === "http:")) {
+      return "";
+    }
+    if (parsed.username || parsed.password) {
+      return "";
+    }
+    return parsed.origin + parsed.pathname.replace(/\/+$/, "");
+  } catch {
+    return "";
+  }
+}
+
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   const rawMediaUrl = (env.PARANO1D_MEDIA_URL ?? "").trim() || DEFAULT_PARANO1D_MEDIA_URL;
   const mediaCheck = validateMediaOrigin(rawMediaUrl);
@@ -114,5 +137,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     mediaConfigError: mediaCheck.ok ? null : mediaCheck.error,
     allowedWebOrigin: (env.ALLOWED_WEB_ORIGIN ?? "").trim(),
     rpcTimeoutMs: parsePositiveInt(env.RPC_UPSTREAM_TIMEOUT_MS, RPC_UPSTREAM_TIMEOUT_MS),
+    supabaseUrl: normalizeSupabaseUrl(env.SUPABASE_URL),
+    supabasePublishableKey: (env.SUPABASE_PUBLISHABLE_KEY ?? "").trim(),
+    supabaseSecretKey: (env.SUPABASE_SECRET_KEY ?? "").trim(),
   };
 }
