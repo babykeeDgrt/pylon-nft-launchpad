@@ -12,8 +12,10 @@
   import {
     applyDab,
     base64ToBytes,
+    bytesToBase64,
     canRedo,
     canUndo,
+    clearStudioDraft,
     createBlankRgba,
     createCategory,
     createDefaultStudioProject,
@@ -44,6 +46,8 @@
     traitVisibility: StudioLayerVisibility;
     activeVariantByCategory: Record<string, string | null>;
     pngBytesByVariantId: Record<string, Uint8Array>;
+    hydrationVersion?: number;
+    onClearProject?: () => void;
   }
 
   let {
@@ -51,6 +55,8 @@
     traitVisibility = $bindable(),
     activeVariantByCategory = $bindable(),
     pngBytesByVariantId = $bindable(),
+    hydrationVersion = 0,
+    onClearProject,
   }: Props = $props();
 
   const FREEHAND_RESOLUTIONS = [512, 1024] as const;
@@ -98,6 +104,7 @@
   let lastSmoothPoint: Point2D | null = null;
   let activeStrokeVariantId: string | null = null;
   let renderQueued = false;
+  let lastAppliedHydrationVersion = 0;
 
   // Derived collections & active selections
   let sortedCategoriesAsc = $derived(
@@ -295,6 +302,9 @@
           img.src = variant.dataUrl;
           imageCache.set(variant.dataUrl, img);
         } else if (img.complete && img.naturalWidth > 0) {
+          if (!bufferMap.has(variant.id)) {
+            hydrateVariantBufferFromImage(variant, img);
+          }
           ctx.save();
           ctx.globalAlpha = alpha;
           ctx.drawImage(img, 0, 0, width, height);
@@ -1022,6 +1032,7 @@
       }
 
       historyVersion += 1;
+      touchProjectUpdatedAt();
       scheduleRender();
       setStatus(
         `Imported "${file.name}" (${imported.project.categories.length} categories, ${Object.keys(imported.pngBytesByVariantId).length} PNGs).`,
@@ -1056,8 +1067,84 @@
     selectedCategoryId = fresh.categories[0]?.id ?? "";
     historyVersion += 1;
     scheduleRender();
+    if (onClearProject) {
+      onClearProject();
+    } else {
+      void clearStudioDraft();
+    }
     setStatus("Cleared project to empty default categories.", "neutral");
   }
+
+  async function hydrateAllVariantBuffers(expectedHydrationVersion: number): Promise<void> {
+    const targetW = project.config.canvasWidth;
+    const targetH = project.config.canvasHeight;
+    const smooth = project.config.mode === "freehand";
+
+    for (const cat of project.categories) {
+      for (const variant of cat.variants) {
+        if (hydrationVersion !== expectedHydrationVersion) return;
+        if (bufferMap.has(variant.id)) continue;
+
+        let img: HTMLImageElement | null = null;
+        const bytes = pngBytesByVariantId[variant.id];
+        if (bytes instanceof Uint8Array && bytes.byteLength > 0) {
+          if (!variant.dataUrl) {
+            variant.dataUrl = `data:image/png;base64,${bytesToBase64(bytes)}`;
+          }
+          try {
+            const blobUrl = URL.createObjectURL(
+              new Blob([new Uint8Array(bytes)], { type: "image/png" }),
+            );
+            try {
+              img = await loadImageFromUrl(blobUrl);
+            } finally {
+              URL.revokeObjectURL(blobUrl);
+            }
+          } catch {
+            img = null;
+          }
+        }
+
+        if (!img && variant.dataUrl) {
+          img = await loadImageFromUrl(variant.dataUrl);
+        }
+
+        if (!img || hydrationVersion !== expectedHydrationVersion) continue;
+        // Guard against overwriting a buffer the user already edited while decoding.
+        if (bufferMap.has(variant.id)) continue;
+
+        const off = document.createElement("canvas");
+        off.width = targetW;
+        off.height = targetH;
+        const ctx = off.getContext("2d");
+        if (!ctx) continue;
+        ctx.imageSmoothingEnabled = smooth;
+        drawImageFitCentered(ctx, img, targetW, targetH);
+        const data = ctx.getImageData(0, 0, targetW, targetH);
+        bufferMap.set(variant.id, {
+          width: targetW,
+          height: targetH,
+          data: new Uint8ClampedArray(data.data),
+        });
+        scheduleRender();
+      }
+    }
+  }
+
+  $effect(() => {
+    const version = hydrationVersion;
+    if (version === lastAppliedHydrationVersion) return;
+    lastAppliedHydrationVersion = version;
+
+    bufferMap.clear();
+    historyMap.clear();
+    imageCache.clear();
+    selectedCategoryId =
+      [...project.categories].sort((a, b) => a.zIndex - b.zIndex)[0]?.id ?? "";
+    historyVersion += 1;
+    scheduleRender();
+    void hydrateAllVariantBuffers(version);
+  });
 
   function handleDocumentPointerDown(event: PointerEvent): void {
     if (!projectMenuOpen) return;
@@ -1156,6 +1243,7 @@
           type="text"
           class="text-input"
           bind:value={project.config.name}
+          oninput={touchProjectUpdatedAt}
           placeholder="Collection name"
           aria-label="Collection name"
         />

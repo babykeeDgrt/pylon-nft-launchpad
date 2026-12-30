@@ -16,15 +16,115 @@ const MAX_RPC_BODY_BYTES = 2_237_632;
 const STUB_STATE_ROOT = "b".repeat(64);
 const STUB_DIFFICULTY_TARGET = `0000${"f".repeat(60)}`;
 const NOIDNT21_PREFIX = "4e4f49444e543231";
+const PAGED_SPEND_PREFIX = "a3";
 const NOIDAS21_MAGIC = Buffer.from("NOIDAS21", "ascii");
 const NOIDAS21_VERSION = 1;
 const KIND_NFT_COLLECTION = 4;
 const KIND_NFT_LISTING_DEFINITION = 64;
 const KIND_NFT_LISTING = 65;
 const NFT_FEE_CREDIT_MICRONOID = 100_000n;
+const FEE_BASE_MICRONOID = 5_000n;
+const FEE_INPUT_MICRONOID = 100n;
+const FEE_OUTPUT_MICRONOID = 700n;
+const FEE_GROWTH_PRICE_MICRONOID = 1_000n;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const OWNER_RE = /^o1[a-z0-9]{6,126}$/;
 const DECIMAL_RE = /^(?:0|[1-9][0-9]*)$/;
+
+const BECH32_CHARSET = "qpzry9x8gf2tvdw0s3jn54khce6mua7l";
+const BECH32M_CONST = 0x2bc830a3;
+const BECH32_GEN = [0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3];
+
+function bech32Polymod(values: number[]): number {
+  let chk = 1;
+  for (const v of values) {
+    const top = chk >>> 25;
+    chk = ((chk & 0x1ffffff) << 5) ^ v;
+    for (let i = 0; i < 5; i += 1) {
+      if ((top >>> i) & 1) {
+        chk ^= BECH32_GEN[i]!;
+      }
+    }
+  }
+  return chk;
+}
+
+function bech32HrpExpand(hrp: string): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < hrp.length; i += 1) {
+    out.push(hrp.charCodeAt(i) >>> 5);
+  }
+  out.push(0);
+  for (let i = 0; i < hrp.length; i += 1) {
+    out.push(hrp.charCodeAt(i) & 31);
+  }
+  return out;
+}
+
+function convertBits(data: number[], fromBits: number, toBits: number, pad: boolean): number[] | null {
+  let acc = 0;
+  let bits = 0;
+  const ret: number[] = [];
+  const maxv = (1 << toBits) - 1;
+  const maxAcc = (1 << (fromBits + toBits - 1)) - 1;
+  for (const value of data) {
+    if (value < 0 || value >> fromBits !== 0) return null;
+    acc = ((acc << fromBits) | value) & maxAcc;
+    bits += fromBits;
+    while (bits >= toBits) {
+      bits -= toBits;
+      ret.push((acc >>> bits) & maxv);
+    }
+  }
+  if (pad) {
+    if (bits > 0) ret.push((acc << (toBits - bits)) & maxv);
+  } else if (bits >= fromBits || ((acc << (toBits - bits)) & maxv) !== 0) {
+    return null;
+  }
+  return ret;
+}
+
+function validateBech32mAddress(
+  raw: string,
+): { valid: true; address: string; hrp: string; payloadHex: string } | { valid: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { valid: false, error: "Empty address" };
+  if (trimmed.toLowerCase() !== trimmed && trimmed.toUpperCase() !== trimmed) {
+    return { valid: false, error: "Mixed-case bech32m address" };
+  }
+  const lower = trimmed.toLowerCase();
+  const pos = lower.lastIndexOf("1");
+  if (pos < 1 || pos + 7 > lower.length) {
+    return { valid: false, error: "Invalid bech32m separator or length" };
+  }
+  const hrp = lower.slice(0, pos);
+  if (hrp !== "o") {
+    return { valid: false, error: `Invalid address HRP '${hrp}' (expected 'o')` };
+  }
+  const dataPart = lower.slice(pos + 1);
+  const words: number[] = [];
+  for (let i = 0; i < dataPart.length; i += 1) {
+    const idx = BECH32_CHARSET.indexOf(dataPart[i]!);
+    if (idx === -1) {
+      return { valid: false, error: "Invalid bech32m character" };
+    }
+    words.push(idx);
+  }
+  const polymod = bech32Polymod([...bech32HrpExpand(hrp), ...words]);
+  if (polymod !== BECH32M_CONST) {
+    return { valid: false, error: "Invalid bech32m checksum" };
+  }
+  const payload = convertBits(words.slice(0, -6), 5, 8, false);
+  if (!payload || payload.length !== 32) {
+    return { valid: false, error: "Address payload must be 32 bytes" };
+  }
+  return {
+    valid: true,
+    address: lower,
+    hrp,
+    payloadHex: Buffer.from(payload).toString("hex"),
+  };
+}
 
 function addressToDigestBytes(addr: string): Buffer {
   return createHash("sha256").update(addr, "utf8").digest();
@@ -201,6 +301,14 @@ export interface StubCollectionRecord {
   metadata_hash: string;
 }
 
+export interface StubSlotRecord {
+  slot_index: number;
+  value: string;
+  creation_id: string;
+  unlock_height: number;
+  reserved: boolean;
+}
+
 export interface StubListingRecord {
   type: "listing";
   collection_id: string;
@@ -209,6 +317,9 @@ export interface StubListingRecord {
   ask_micronoid: string;
   expiry_height: number;
   metadata_hash: string;
+  slot_index?: number;
+  sequence?: number;
+  source_sequence?: number;
 }
 
 export interface StubNftItemRecord {
@@ -217,6 +328,9 @@ export interface StubNftItemRecord {
   serial: string;
   owner: string;
   metadata_hash: string;
+  slot_index?: number;
+  sequence?: number;
+  unlock_height?: number;
 }
 
 export interface E2eRpcStub {
@@ -235,6 +349,8 @@ export interface E2eRpcStub {
   seedCollection: (record: Omit<StubCollectionRecord, "type">) => void;
   seedListing: (record: Omit<StubListingRecord, "type">) => void;
   seedHolding: (record: Omit<StubNftItemRecord, "type">) => void;
+  seedSlots: (owner: string, slots: StubSlotRecord[]) => void;
+  getSlots: (owner: string) => StubSlotRecord[];
   close: () => Promise<void>;
 }
 
@@ -279,6 +395,7 @@ interface ValidatedPrepareInfo {
   serial?: string;
   askMicronoid?: string;
   expiryHeight?: number;
+  recipient?: string;
 }
 
 function validatePrepareRequest(raw: unknown): ValidatedPrepareInfo {
@@ -385,6 +502,28 @@ function validatePrepareRequest(raw: unknown): ValidatedPrepareInfo {
         serial: req.serial,
       };
     }
+    case "transfer_nft": {
+      if (typeof req.collection_id !== "string" || !HEX64_RE.test(req.collection_id)) {
+        throw { code: -32602, message: "Invalid collection_id" };
+      }
+      if (typeof req.serial !== "string" || !DECIMAL_RE.test(req.serial)) {
+        throw { code: -32602, message: "Invalid serial" };
+      }
+      if (typeof req.recipient !== "string") {
+        throw { code: -32602, message: "Invalid recipient" };
+      }
+      const checked = validateBech32mAddress(req.recipient);
+      if (!checked.valid) {
+        throw { code: -32602, message: `Invalid recipient: ${checked.error}` };
+      }
+      return {
+        action,
+        collectionId: req.collection_id,
+        metadataHashes: [],
+        serial: req.serial,
+        recipient: checked.address,
+      };
+    }
     default:
       throw { code: -32602, message: `Unsupported stub action: ${action}` };
   }
@@ -451,25 +590,86 @@ export async function startE2eRpcStub(options: {
   let lastPreparedSerial: string | null = null;
   let lastPreparedAskMicronoid: string | null = null;
   let lastPreparedExpiryHeight: number | null = null;
+  let lastPreparedRecipient: string | null = null;
   let prepareNonce = 0;
   let injectedTipChangedOnMint = Boolean(options.skipTipChangedInjection);
   let tipChangedInjections = 0;
 
+  let nextNativeSlotIndex = 200;
+  let nextNativeSequence = 500;
+  let nextCoinCreationId = 2_000n;
+  let nextSlotHintBase = 5_000;
+
   const collections = new Map<string, StubCollectionRecord>();
   const listings = new Map<string, StubListingRecord>();
   const holdingsByOwner = new Map<string, StubNftItemRecord[]>();
+  const slotsByOwner = new Map<string, StubSlotRecord[]>([
+    [
+      fixture.expected_address,
+      [
+        {
+          slot_index: 10,
+          value: "150000000",
+          creation_id: "1001",
+          unlock_height: 0,
+          reserved: false,
+        },
+        {
+          slot_index: 11,
+          value: "100000000",
+          creation_id: "1002",
+          unlock_height: 0,
+          reserved: false,
+        },
+      ],
+    ],
+  ]);
+
+  function allocateNativeSlot(): number {
+    const slot = nextNativeSlotIndex;
+    nextNativeSlotIndex += 1;
+    return slot;
+  }
+
+  function allocateNativeSequence(): number {
+    const seq = nextNativeSequence;
+    nextNativeSequence += 1;
+    return seq;
+  }
+
+  function collectUsedSlotIndices(): Set<number> {
+    const used = new Set<number>();
+    for (const slots of slotsByOwner.values()) {
+      for (const s of slots) used.add(s.slot_index);
+    }
+    for (const items of holdingsByOwner.values()) {
+      for (const item of items) {
+        if (item.slot_index !== undefined) used.add(item.slot_index);
+      }
+    }
+    for (const lst of listings.values()) {
+      if (lst.slot_index !== undefined) used.add(lst.slot_index);
+    }
+    return used;
+  }
 
   function listingKey(collectionId: string, serial: string): string {
     return `${collectionId}:${serial}`;
   }
 
   function addHolding(item: StubNftItemRecord): void {
-    const existing = holdingsByOwner.get(item.owner) ?? [];
+    const normalized: StubNftItemRecord = {
+      ...item,
+      slot_index: item.slot_index ?? allocateNativeSlot(),
+      sequence: item.sequence ?? allocateNativeSequence(),
+      unlock_height: item.unlock_height ?? 0,
+    };
+    const existing = holdingsByOwner.get(normalized.owner) ?? [];
     const filtered = existing.filter(
-      (h) => !(h.collection_id === item.collection_id && h.serial === item.serial),
+      (h) => !(h.collection_id === normalized.collection_id && h.serial === normalized.serial),
     );
-    filtered.push(item);
-    holdingsByOwner.set(item.owner, filtered);
+    filtered.push(normalized);
+    holdingsByOwner.set(normalized.owner, filtered);
   }
 
   function removeHolding(owner: string, collectionId: string, serial: string): StubNftItemRecord | null {
@@ -676,6 +876,7 @@ export async function startE2eRpcStub(options: {
           lastPreparedSerial = validated.serial ?? null;
           lastPreparedAskMicronoid = validated.askMicronoid ?? null;
           lastPreparedExpiryHeight = validated.expiryHeight ?? null;
+          lastPreparedRecipient = validated.recipient ?? null;
 
           prepareNonce += 1;
           const bumpedPlan = structuredClone(realNativePlan) as unknown as Record<string, unknown> & {
@@ -715,10 +916,16 @@ export async function startE2eRpcStub(options: {
 
         case "paranoid_submitTxIntent": {
           const hex = params[0];
-          if (typeof hex !== "string" || !hex.toLowerCase().startsWith(NOIDNT21_PREFIX)) {
-            throw { code: -32000, message: "Invalid NOIDNT21 intent hex" };
+          if (typeof hex !== "string" || hex.trim().length === 0) {
+            throw { code: -32000, message: "Invalid tx intent hex" };
           }
-          const decoded = Buffer.from(hex, "hex");
+          const cleanHex = hex.trim().replace(/^0x/i, "").toLowerCase();
+          const isPagedSpend = cleanHex.startsWith(PAGED_SPEND_PREFIX);
+          const isNativeIntent = cleanHex.startsWith(NOIDNT21_PREFIX);
+          if (!isPagedSpend && !isNativeIntent) {
+            throw { code: -32000, message: "Invalid NOIDNT21 or 0xA3 PagedSpend intent hex" };
+          }
+          const decoded = Buffer.from(cleanHex, "hex");
           if (decoded.byteLength < 10_000) {
             throw {
               code: -32000,
@@ -726,11 +933,106 @@ export async function startE2eRpcStub(options: {
             };
           }
 
+          if (isPagedSpend) {
+            const pagedInfo = runChainHelper<{
+              logical_txid: string;
+              fee_micronoid: string;
+              input_owner: string;
+              inputs: Array<{ slot_index: number; amount: string; creation_id: string }>;
+              outputs: Array<{ slot_index: number; amount: string; owner: string }>;
+            }>("paged-txid", { intent_hex: cleanHex });
+
+            const ownerSlots = [...(slotsByOwner.get(pagedInfo.input_owner) ?? [])];
+            for (const inp of pagedInfo.inputs) {
+              const idx = ownerSlots.findIndex(
+                (s) => s.slot_index === inp.slot_index && s.creation_id === inp.creation_id,
+              );
+              if (idx === -1) {
+                throw {
+                  code: -32000,
+                  message: `Input slot ${inp.slot_index} (creation_id=${inp.creation_id}) not found for ${pagedInfo.input_owner}`,
+                };
+              }
+              if (ownerSlots[idx]!.value !== inp.amount) {
+                throw {
+                  code: -32000,
+                  message: `Input slot ${inp.slot_index} amount mismatch: expected ${ownerSlots[idx]!.value}, got ${inp.amount}`,
+                };
+              }
+              ownerSlots.splice(idx, 1);
+            }
+            slotsByOwner.set(pagedInfo.input_owner, ownerSlots);
+
+            for (const out of pagedInfo.outputs) {
+              const recipientSlots = [...(slotsByOwner.get(out.owner) ?? [])];
+              recipientSlots.push({
+                slot_index: out.slot_index,
+                value: out.amount,
+                creation_id: (nextCoinCreationId++).toString(),
+                unlock_height: 0,
+                reserved: false,
+              });
+              slotsByOwner.set(out.owner, recipientSlots);
+            }
+
+            const mined = runChainHelper<{
+              parent_hash: string;
+              block_hash: string;
+              height: number;
+              parent_height: number;
+              header_hex: string;
+              tx_root: string;
+              timestamp: number;
+            }>("build-block", {
+              parent_header_hex: tipBlock.headerHex,
+              tx_hashes: [pagedInfo.logical_txid],
+            });
+
+            const newBlock: ChainBlock = {
+              hash: mined.block_hash,
+              prevHash: mined.parent_hash,
+              txRoot: mined.tx_root,
+              height: mined.height,
+              timestamp: mined.timestamp,
+              headerHex: mined.header_hex,
+              txHashes: [pagedInfo.logical_txid],
+            };
+            blocksByHash.set(newBlock.hash, newBlock);
+            blocksByHeight.set(newBlock.height, newBlock);
+            tipBlock = newBlock;
+
+            const confirmedRecord: ConfirmedStubTx = {
+              txid: pagedInfo.logical_txid,
+              height: newBlock.height,
+              blockHash: newBlock.hash,
+              txIndex: 0,
+              feeMicronoid: pagedInfo.fee_micronoid,
+              action: "paged_spend",
+              collectionId: null,
+              metadataHashes: [],
+              authority: pagedInfo.input_owner,
+            };
+            txMap.set(pagedInfo.logical_txid, confirmedRecord);
+            confirmedTxs.push(confirmedRecord);
+            submittedIntents.push({
+              txid: pagedInfo.logical_txid,
+              byteLength: decoded.byteLength,
+              action: "paged_spend",
+              collectionId: null,
+              metadataHashes: [],
+              height: newBlock.height,
+              blockHash: newBlock.hash,
+            });
+
+            sendJson(res, 200, { jsonrpc: "2.0", id, result: pagedInfo.logical_txid });
+            return;
+          }
+
           // Compute exact Poseidon2b logical_txid from the real NOIDNT21 intent!
           const txInfo = runChainHelper<{
             logical_txid: string;
             fee_micronoid: string;
-          }>("logical-txid", { intent_hex: hex });
+          }>("logical-txid", { intent_hex: cleanHex });
 
           // Mine a new immutable linked child block with genuine Poseidon2b tx_root & block_id!
           const mined = runChainHelper<{
@@ -840,6 +1142,9 @@ export async function startE2eRpcStub(options: {
               ask_micronoid: lastPreparedAskMicronoid,
               expiry_height: lastPreparedExpiryHeight,
               metadata_hash: metaHash,
+              slot_index: allocateNativeSlot(),
+              sequence: allocateNativeSequence(),
+              source_sequence: held?.sequence ?? allocateNativeSequence(),
             });
             nativeSummary = emptyNative("list_nft", lastPreparedOwner);
             nativeSummary.nft_inputs.push({
@@ -949,6 +1254,44 @@ export async function startE2eRpcStub(options: {
                 expiry_height: null,
               });
             }
+          } else if (
+            lastPreparedAction === "transfer_nft" &&
+            lastPreparedCollectionId &&
+            lastPreparedOwner &&
+            lastPreparedSerial &&
+            lastPreparedRecipient
+          ) {
+            const held = removeHolding(lastPreparedOwner, lastPreparedCollectionId, lastPreparedSerial);
+            const metaHash = held?.metadata_hash ?? "0".repeat(64);
+            const serialNum = Number(lastPreparedSerial);
+            addHolding({
+              type: "nft",
+              collection_id: lastPreparedCollectionId,
+              serial: lastPreparedSerial,
+              owner: lastPreparedRecipient,
+              metadata_hash: metaHash,
+            });
+            nativeSummary = emptyNative("transfer_nft", lastPreparedOwner);
+            nativeSummary.nft_inputs.push({
+              collection_id: lastPreparedCollectionId,
+              serial: serialNum,
+              owner: lastPreparedOwner,
+              metadata_hash: metaHash,
+              unlock_height: 0,
+              listed: false,
+              ask_micronoid: null,
+              expiry_height: null,
+            });
+            nativeSummary.nft_outputs.push({
+              collection_id: lastPreparedCollectionId,
+              serial: serialNum,
+              owner: lastPreparedRecipient,
+              metadata_hash: metaHash,
+              unlock_height: 0,
+              listed: false,
+              ask_micronoid: null,
+              expiry_height: null,
+            });
           }
 
           const confirmedRecord: ConfirmedStubTx = {
@@ -1096,9 +1439,111 @@ export async function startE2eRpcStub(options: {
           sendJson(res, 200, { jsonrpc: "2.0", id, result: null });
           return;
 
-        case "paranoid_getSlotsByOwner":
-          sendJson(res, 200, { jsonrpc: "2.0", id, result: [] });
+        case "paranoid_getSlotsByOwner": {
+          const ownerRaw = typeof params[0] === "string" ? params[0].trim().toLowerCase() : "";
+          const slots = (slotsByOwner.get(ownerRaw) ?? [])
+            .map((s) => ({
+              slot_index: s.slot_index,
+              value: s.value,
+              creation_id: s.creation_id,
+              unlock_height: s.unlock_height,
+              reserved: s.reserved,
+            }))
+            .sort((a, b) => a.slot_index - b.slot_index);
+          sendJson(res, 200, { jsonrpc: "2.0", id, result: slots });
           return;
+        }
+
+        case "paranoid_getSlotHints": {
+          const countRaw = params[0] !== undefined ? Number(params[0]) : 16;
+          if (!Number.isInteger(countRaw) || countRaw < 1 || countRaw > 512) {
+            throw { code: -32602, message: "Invalid slot hint count (expected 1..=512)" };
+          }
+          const used = collectUsedSlotIndices();
+          const hints: number[] = [];
+          let candidate = nextSlotHintBase;
+          while (hints.length < countRaw) {
+            if (!used.has(candidate)) {
+              hints.push(candidate);
+            }
+            candidate += 1;
+          }
+          nextSlotHintBase = candidate;
+          sendJson(res, 200, { jsonrpc: "2.0", id, result: hints });
+          return;
+        }
+
+        case "paranoid_getEpochAnchor":
+          sendJson(res, 200, { jsonrpc: "2.0", id, result: tipBlock.hash });
+          return;
+
+        case "paranoid_estimateFeeDetailed": {
+          const nInputs = Number(params[0]);
+          const nOutputs = Number(params[1]);
+          if (
+            !Number.isInteger(nInputs) ||
+            nInputs < 0 ||
+            !Number.isInteger(nOutputs) ||
+            nOutputs < 0
+          ) {
+            throw { code: -32602, message: "Expected non-negative integer [n_inputs, n_outputs]" };
+          }
+          const netNewSlots = BigInt(Math.max(0, nOutputs - nInputs));
+          const baseFee = FEE_BASE_MICRONOID;
+          const inputFee = FEE_INPUT_MICRONOID * BigInt(nInputs);
+          const outputFee = FEE_OUTPUT_MICRONOID * BigInt(nOutputs);
+          const growthFee = FEE_GROWTH_PRICE_MICRONOID * netNewSlots;
+          const consensusMin = baseFee + inputFee + outputFee + growthFee;
+          const relayFloor = consensusMin;
+          sendJson(res, 200, {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              fee_micronoid: consensusMin.toString(),
+              consensus_minimum_micronoid: consensusMin.toString(),
+              relay_floor_micronoid: relayFloor.toString(),
+              net_new_slots: netNewSlots.toString(),
+              active_slot_count: "1024",
+              growth_price_micronoid: FEE_GROWTH_PRICE_MICRONOID.toString(),
+              breakdown: {
+                base_fee_micronoid: baseFee.toString(),
+                input_fee_micronoid: inputFee.toString(),
+                output_fee_micronoid: outputFee.toString(),
+                growth_fee_micronoid: growthFee.toString(),
+                consensus_minimum_micronoid: consensusMin.toString(),
+                relay_floor_micronoid: relayFloor.toString(),
+              },
+            },
+          });
+          return;
+        }
+
+        case "paranoid_validateAddress": {
+          const rawAddr = typeof params[0] === "string" ? params[0] : "";
+          const checked = validateBech32mAddress(rawAddr);
+          if (!checked.valid) {
+            sendJson(res, 200, {
+              jsonrpc: "2.0",
+              id,
+              result: {
+                valid: false,
+                error: checked.error,
+              },
+            });
+            return;
+          }
+          sendJson(res, 200, {
+            jsonrpc: "2.0",
+            id,
+            result: {
+              valid: true,
+              address: checked.address,
+              hrp: checked.hrp,
+              payload_hex: checked.payloadHex,
+            },
+          });
+          return;
+        }
 
         case "paranoid_getContractProtocol":
           sendJson(res, 200, {
@@ -1216,17 +1661,109 @@ export async function startE2eRpcStub(options: {
         }
 
         case "paranoid_getNativeHoldings": {
-          const owner = typeof params[0] === "string" ? params[0] : "";
-          const items = holdingsByOwner.get(owner) ?? [];
+          const [ownerRaw, cursorRaw, limitRaw] = params;
+          const owner = typeof ownerRaw === "string" ? ownerRaw.trim().toLowerCase() : "";
+          const limitNum = limitRaw !== undefined ? Number(limitRaw) : 128;
+          if (!Number.isInteger(limitNum) || limitNum < 1 || limitNum > 128) {
+            throw { code: -32000, message: "native holdings page limit must be 1..=128" };
+          }
+          let afterSlot = -1;
+          if (cursorRaw !== null && cursorRaw !== undefined) {
+            if (typeof cursorRaw !== "object" || Array.isArray(cursorRaw)) {
+              throw { code: -32602, message: "native holdings cursor must be an object or null" };
+            }
+            const cur = cursorRaw as Record<string, unknown>;
+            if (
+              cur.owner !== owner ||
+              cur.height !== tipBlock.height ||
+              cur.block_hash !== tipBlock.hash
+            ) {
+              throw { code: -32000, message: "native holdings cursor binding mismatch" };
+            }
+            if (typeof cur.after_slot === "number" && Number.isInteger(cur.after_slot)) {
+              afterSlot = cur.after_slot;
+            }
+          }
+
+          interface EncodedHolding {
+            root: string;
+            kind: number;
+            opening_hex: string;
+            dependency_hex: string | null;
+            slot_index: number;
+            creation_id: string;
+            amount_micronoid: string;
+            unlock_height: number;
+            reserved: boolean;
+          }
+
+          const allEntries: EncodedHolding[] = [];
+          const nftRecords = holdingsByOwner.get(owner) ?? [];
+          for (const rec of nftRecords) {
+            const slotIdx = rec.slot_index ?? allocateNativeSlot();
+            const seq = rec.sequence ?? allocateNativeSequence();
+            rec.slot_index = slotIdx;
+            rec.sequence = seq;
+            allEntries.push(
+              runChainHelper<EncodedHolding>("native-nft-holding", {
+                collection_id: rec.collection_id,
+                serial: Number(rec.serial),
+                owner: rec.owner,
+                metadata_hash: rec.metadata_hash,
+                slot_index: slotIdx,
+                sequence: seq,
+                unlock_height: rec.unlock_height ?? 0,
+              }),
+            );
+          }
+
+          for (const lst of listings.values()) {
+            if (lst.seller.toLowerCase() !== owner) continue;
+            const slotIdx = lst.slot_index ?? allocateNativeSlot();
+            const seq = lst.sequence ?? allocateNativeSequence();
+            const srcSeq = lst.source_sequence ?? allocateNativeSequence();
+            lst.slot_index = slotIdx;
+            lst.sequence = seq;
+            lst.source_sequence = srcSeq;
+            allEntries.push(
+              runChainHelper<EncodedHolding>("native-listing-holding", {
+                collection_id: lst.collection_id,
+                serial: Number(lst.serial),
+                seller: lst.seller,
+                ask_micronoid: Number(lst.ask_micronoid),
+                expiry_height: lst.expiry_height,
+                metadata_hash: lst.metadata_hash,
+                slot_index: slotIdx,
+                sequence: seq,
+                source_sequence: srcSeq,
+              }),
+            );
+          }
+
+          allEntries.sort((a, b) => a.slot_index - b.slot_index);
+          const filtered = afterSlot >= 0 ? allEntries.filter((e) => e.slot_index > afterSlot) : allEntries;
+          const page = filtered.slice(0, limitNum);
+          const hasMore = filtered.length > limitNum;
+          const next =
+            hasMore && page.length > 0
+              ? {
+                  owner,
+                  height: tipBlock.height,
+                  block_hash: tipBlock.hash,
+                  after_slot: page[page.length - 1]!.slot_index,
+                }
+              : null;
+
           sendJson(res, 200, {
             jsonrpc: "2.0",
             id,
             result: {
+              owner,
               height: tipBlock.height,
               block_hash: tipBlock.hash,
               state_root: STUB_STATE_ROOT,
-              items,
-              next: null,
+              holdings: page,
+              next,
             },
           });
           return;
@@ -1293,11 +1830,22 @@ export async function startE2eRpcStub(options: {
       listings.set(listingKey(record.collection_id, record.serial), {
         type: "listing",
         ...record,
+        slot_index: record.slot_index ?? allocateNativeSlot(),
+        sequence: record.sequence ?? allocateNativeSequence(),
+        source_sequence: record.source_sequence ?? allocateNativeSequence(),
       });
     },
     seedHolding: (record) => {
       addHolding({ type: "nft", ...record });
     },
+    seedSlots: (owner, slots) => {
+      slotsByOwner.set(
+        owner.trim().toLowerCase(),
+        slots.map((s) => ({ ...s })),
+      );
+    },
+    getSlots: (owner) =>
+      (slotsByOwner.get(owner.trim().toLowerCase()) ?? []).map((s) => ({ ...s })),
     close: () =>
       new Promise<void>((resolve, reject) => {
         server.closeAllConnections?.();

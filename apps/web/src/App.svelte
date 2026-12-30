@@ -11,11 +11,16 @@
   import GenerateView from "./components/GenerateView.svelte";
   import LaunchView from "./components/LaunchView.svelte";
   import StudioView from "./components/StudioView.svelte";
+  import WalletDrawer from "./components/WalletDrawer.svelte";
   import { fetchHealth } from "./lib/api";
   import type { GeneratedAssetPack } from "./lib/generator";
   import { disposeProverWorker } from "./lib/prover";
+  import { walletStore } from "./lib/wallet";
   import {
+    clearStudioDraft,
     createDefaultStudioProject,
+    loadStudioDraft,
+    saveStudioDraft,
     type StudioLayerVisibility,
   } from "./lib/studio";
 
@@ -55,6 +60,138 @@
   let activeVariantByCategory = $state<Record<string, string | null>>(initialActiveVariants);
   let pngBytesByVariantId = $state<Record<string, Uint8Array>>({});
   let assetPack = $state<GeneratedAssetPack | null>(null);
+
+  const initialUpdatedAt = initialProject.updatedAt;
+  const STUDIO_SAVE_DEBOUNCE_MS = 300;
+  let hydrated = $state(false);
+  let studioHydrationVersion = $state(0);
+  let suppressNextAutoSave = false;
+  let userClearedDuringLoad = false;
+  let hasPendingSave = false;
+  let saveTimer: number | null = null;
+  let writeGeneration = 0;
+  let writeChain: Promise<void> = Promise.resolve();
+
+  function clearSaveTimer(): void {
+    if (saveTimer !== null && typeof window !== "undefined") {
+      window.clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+  }
+
+  function snapshotStudioDraft() {
+    return {
+      project,
+      traitVisibility,
+      activeVariantByCategory,
+      pngBytesByVariantId,
+    };
+  }
+
+  function enqueueSave(): void {
+    const gen = writeGeneration;
+    const payload = snapshotStudioDraft();
+    writeChain = writeChain.then(async () => {
+      if (gen !== writeGeneration) return;
+      try {
+        await saveStudioDraft(payload);
+      } catch {
+        // Ignore storage errors silently.
+      }
+    });
+  }
+
+  function flushPendingSave(): void {
+    if (!hydrated || !hasPendingSave) return;
+    clearSaveTimer();
+    hasPendingSave = false;
+    enqueueSave();
+  }
+
+  function scheduleAutoSave(): void {
+    hasPendingSave = true;
+    clearSaveTimer();
+    if (typeof window === "undefined") {
+      hasPendingSave = false;
+      enqueueSave();
+      return;
+    }
+    saveTimer = window.setTimeout(() => {
+      saveTimer = null;
+      if (!hydrated || !hasPendingSave) return;
+      hasPendingSave = false;
+      enqueueSave();
+    }, STUDIO_SAVE_DEBOUNCE_MS);
+  }
+
+  function handleClearStudioDraft(): void {
+    userClearedDuringLoad = true;
+    writeGeneration += 1;
+    clearSaveTimer();
+    hasPendingSave = false;
+    suppressNextAutoSave = true;
+    const gen = writeGeneration;
+    writeChain = writeChain.then(async () => {
+      if (gen !== writeGeneration) return;
+      try {
+        await clearStudioDraft();
+      } catch {
+        // Ignore storage errors silently.
+      }
+    });
+  }
+
+  async function hydrateStudioDraft(): Promise<void> {
+    try {
+      const draft = await loadStudioDraft();
+      if (draft && !userClearedDuringLoad && project.updatedAt === initialUpdatedAt) {
+        suppressNextAutoSave = true;
+        project = draft.project;
+        traitVisibility = draft.traitVisibility;
+        activeVariantByCategory = draft.activeVariantByCategory;
+        pngBytesByVariantId = draft.pngBytesByVariantId;
+        studioHydrationVersion += 1;
+      }
+    } catch {
+      // Ignore storage errors silently.
+    } finally {
+      if (!userClearedDuringLoad && project.updatedAt === initialUpdatedAt) {
+        suppressNextAutoSave = true;
+      }
+      hydrated = true;
+    }
+  }
+
+  $effect(() => {
+    // Explicitly track all Studio draft fields that should trigger persistence.
+    void project.updatedAt;
+    void project.config.name;
+    void project.config.mode;
+    void project.config.canvasWidth;
+    void project.config.canvasHeight;
+    for (const cat of project.categories) {
+      void cat.id;
+      void cat.zIndex;
+      void traitVisibility[cat.id];
+      void activeVariantByCategory[cat.id];
+      for (const variant of cat.variants) {
+        void variant.id;
+        void variant.name;
+        void variant.dataUrl.length;
+        void pngBytesByVariantId[variant.id];
+      }
+    }
+    for (const key of Object.keys(pngBytesByVariantId)) {
+      void pngBytesByVariantId[key];
+    }
+
+    if (!hydrated) return;
+    if (suppressNextAutoSave) {
+      suppressNextAutoSave = false;
+      return;
+    }
+    scheduleAutoSave();
+  });
 
   let isCreateWorkflow = $derived(activeStage !== "drops");
   let activeCreatorIndex = $derived(
@@ -131,14 +268,27 @@
   onMount(() => {
     applyHashRoute(typeof window !== "undefined" ? window.location.hash : "");
     const onHashChange = () => applyHashRoute(window.location.hash);
+    const onPageHide = () => flushPendingSave();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") {
+        flushPendingSave();
+      }
+    };
     window.addEventListener("hashchange", onHashChange);
+    window.addEventListener("pagehide", onPageHide);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     void probeDropsFlagSilently();
+    void hydrateStudioDraft();
     return () => {
       window.removeEventListener("hashchange", onHashChange);
+      window.removeEventListener("pagehide", onPageHide);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      clearSaveTimer();
     };
   });
 
   onDestroy(() => {
+    clearSaveTimer();
     disposeProverWorker();
   });
 </script>
@@ -225,6 +375,22 @@
         + Create
       </a>
 
+      <button
+        type="button"
+        class={["btn wallet-nav-btn", { "wallet-nav-unlocked": walletStore.unlocked }]}
+        data-testid="wallet-nav-btn"
+        aria-haspopup="dialog"
+        aria-expanded={walletStore.open}
+        onclick={() => walletStore.openWallet()}
+      >
+        {#if walletStore.unlocked}
+          <span class="wallet-dot" aria-hidden="true"></span>
+          <span class="mono">{walletStore.shortAddress}</span>
+        {:else}
+          Wallet
+        {/if}
+      </button>
+
       <a
         class="nav-external"
         href={NOIDIUM_NFTS_URL}
@@ -280,6 +446,8 @@
         bind:traitVisibility
         bind:activeVariantByCategory
         bind:pngBytesByVariantId
+        hydrationVersion={studioHydrationVersion}
+        onClearProject={handleClearStudioDraft}
       />
     </div>
 
@@ -341,6 +509,8 @@
     <span class="footer-note">Built on Parano1d</span>
   </footer>
 </div>
+
+<WalletDrawer />
 
 <style>
   .shell {
@@ -448,6 +618,28 @@
 
   .create-cta:hover {
     text-decoration: none;
+  }
+
+  .wallet-nav-btn {
+    min-height: 2.35rem;
+    padding: 0 0.85rem;
+    font-size: 0.86rem;
+    background: var(--surface-warm);
+    white-space: nowrap;
+  }
+
+  .wallet-nav-unlocked {
+    background: var(--ok-dim);
+    color: #14532d;
+  }
+
+  .wallet-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ok);
+    border: 1.5px solid var(--ink);
+    flex: none;
   }
 
   .nav-external {
@@ -593,6 +785,12 @@
       padding: 0 0.75rem;
       min-height: 2.15rem;
       font-size: 0.84rem;
+    }
+
+    .wallet-nav-btn {
+      padding: 0 0.65rem;
+      min-height: 2.15rem;
+      font-size: 0.8rem;
     }
 
     .nav-external {

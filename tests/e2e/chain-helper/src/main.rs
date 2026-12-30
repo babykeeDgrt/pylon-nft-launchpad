@@ -1,7 +1,10 @@
 use noid_poseidon2b::native::domain::TAG_TXROOT;
 use noid_poseidon2b::native::{compress, compress_with_tag};
 use noid_poseidon2b::primitives::{Address, Digest};
+use noid_tx::native_assets::nft_market::{ListingDefinition, ListingState, NftMarketOpening};
 use noid_tx::native_assets::wire::NativeIntent;
+use noid_tx::native_assets::{native_creation_id, CollectionId, NativeOpening, NftItem};
+use noid_tx::paged_spend::{validate_paged_spend, PagedSpendIntent};
 use parano1d_authorization::native::header::{self, BlockHeader};
 use serde::{Deserialize, Serialize};
 use std::io::{self, Read};
@@ -332,6 +335,170 @@ struct BumpPlanResp {
     plan_id: String,
 }
 
+#[derive(Deserialize)]
+struct PagedTxidReq {
+    intent_hex: String,
+}
+
+#[derive(Serialize)]
+struct PagedTxInputDto {
+    slot_index: u32,
+    amount: String,
+    creation_id: String,
+}
+
+#[derive(Serialize)]
+struct PagedTxOutputDto {
+    slot_index: u32,
+    amount: String,
+    owner: String,
+}
+
+#[derive(Serialize)]
+struct PagedTxidResp {
+    logical_txid: String,
+    fee_micronoid: String,
+    input_owner: String,
+    inputs: Vec<PagedTxInputDto>,
+    outputs: Vec<PagedTxOutputDto>,
+}
+
+#[derive(Deserialize)]
+struct NativeNftHoldingReq {
+    collection_id: String,
+    serial: u64,
+    owner: String,
+    metadata_hash: String,
+    slot_index: u32,
+    sequence: u64,
+    #[serde(default)]
+    unlock_height: u64,
+}
+
+#[derive(Deserialize)]
+struct NativeListingHoldingReq {
+    collection_id: String,
+    serial: u64,
+    seller: String,
+    ask_micronoid: u64,
+    expiry_height: u64,
+    metadata_hash: String,
+    slot_index: u32,
+    sequence: u64,
+    source_sequence: u64,
+}
+
+#[derive(Serialize)]
+struct NativeHoldingDto {
+    root: String,
+    kind: u16,
+    opening_hex: String,
+    dependency_hex: Option<String>,
+    slot_index: u32,
+    creation_id: String,
+    amount_micronoid: String,
+    unlock_height: u64,
+    reserved: bool,
+}
+
+fn cmd_paged_txid() -> Result<String, String> {
+    let req: PagedTxidReq = serde_json::from_str(&read_stdin()?).map_err(|e| e.to_string())?;
+    let bytes = hex::decode(req.intent_hex.trim()).map_err(|e| format!("invalid intent hex: {e}"))?;
+    let intent = PagedSpendIntent::from_bytes(&bytes).map_err(|e| e.to_string())?;
+    let facts = validate_paged_spend(&intent.pages).map_err(|e| e.to_string())?;
+    let mut inputs = Vec::new();
+    let mut outputs = Vec::new();
+    for page in &intent.pages {
+        for (_, inp) in page.body.live_inputs() {
+            inputs.push(PagedTxInputDto {
+                slot_index: inp.slot_index,
+                amount: inp.amount.to_string(),
+                creation_id: inp.creation_id.to_string(),
+            });
+        }
+        for (_, out) in page.body.live_outputs() {
+            outputs.push(PagedTxOutputDto {
+                slot_index: out.slot_index,
+                amount: out.amount.to_string(),
+                owner: out.owner.to_bech32(),
+            });
+        }
+    }
+    serde_json::to_string(&PagedTxidResp {
+        logical_txid: hex::encode(facts.logical_txid.0),
+        fee_micronoid: facts.fee.to_string(),
+        input_owner: facts.input_owner.to_bech32(),
+        inputs,
+        outputs,
+    })
+    .map_err(|e| e.to_string())
+}
+
+fn cmd_native_nft_holding() -> Result<String, String> {
+    let req: NativeNftHoldingReq =
+        serde_json::from_str(&read_stdin()?).map_err(|e| e.to_string())?;
+    let collection_id = decode_digest(&req.collection_id)?;
+    let owner = Address::parse(req.owner.trim()).map_err(|e| e.to_string())?;
+    let metadata = decode_digest(&req.metadata_hash)?;
+    let creation_id = native_creation_id(req.sequence).map_err(|e| e.to_string())?;
+    let opening = NativeOpening::NftItem(NftItem {
+        collection: CollectionId(collection_id),
+        owner,
+        metadata,
+        serial: req.serial,
+        unlock_height: req.unlock_height,
+    });
+    let opening_bytes = opening.to_bytes().map_err(|e| e.to_string())?;
+    serde_json::to_string(&NativeHoldingDto {
+        root: hex::encode(opening.root().0),
+        kind: opening.kind() as u16,
+        opening_hex: hex::encode(opening_bytes),
+        dependency_hex: None,
+        slot_index: req.slot_index,
+        creation_id: creation_id.to_string(),
+        amount_micronoid: opening.amount_micronoid().to_string(),
+        unlock_height: opening.unlock_height(),
+        reserved: false,
+    })
+    .map_err(|e| e.to_string())
+}
+
+fn cmd_native_listing_holding() -> Result<String, String> {
+    let req: NativeListingHoldingReq =
+        serde_json::from_str(&read_stdin()?).map_err(|e| e.to_string())?;
+    let collection_id = decode_digest(&req.collection_id)?;
+    let seller = Address::parse(req.seller.trim()).map_err(|e| e.to_string())?;
+    let metadata = decode_digest(&req.metadata_hash)?;
+    let creation_id = native_creation_id(req.sequence).map_err(|e| e.to_string())?;
+    let source_creation_id = native_creation_id(req.source_sequence).map_err(|e| e.to_string())?;
+    let def = ListingDefinition {
+        collection: CollectionId(collection_id),
+        seller,
+        metadata,
+        serial: req.serial,
+        source_creation_id,
+        ask: req.ask_micronoid,
+        expiry_height: req.expiry_height,
+    };
+    let state = ListingState::initial(def).map_err(|e| e.to_string())?;
+    let def_opening = NativeOpening::NftMarket(NftMarketOpening::Definition(def));
+    let listing_opening = NativeOpening::NftMarket(NftMarketOpening::Listing(state));
+    let opening_bytes = listing_opening.to_bytes().map_err(|e| e.to_string())?;
+    let dep_bytes = def_opening.to_bytes().map_err(|e| e.to_string())?;
+    serde_json::to_string(&NativeHoldingDto {
+        root: hex::encode(listing_opening.root().0),
+        kind: listing_opening.kind() as u16,
+        opening_hex: hex::encode(opening_bytes),
+        dependency_hex: Some(hex::encode(dep_bytes)),
+        slot_index: req.slot_index,
+        creation_id: creation_id.to_string(),
+        amount_micronoid: listing_opening.amount_micronoid().to_string(),
+        unlock_height: listing_opening.unlock_height(),
+        reserved: false,
+    })
+    .map_err(|e| e.to_string())
+}
+
 fn cmd_bump_plan() -> Result<String, String> {
     let req: BumpPlanReq = serde_json::from_str(&read_stdin()?).map_err(|e| e.to_string())?;
     let parent_bytes =
@@ -391,8 +558,11 @@ fn main() {
         "build-block" => cmd_build_block(),
         "verify-receipt" => cmd_verify_receipt(),
         "bump-plan" => cmd_bump_plan(),
+        "paged-txid" => cmd_paged_txid(),
+        "native-nft-holding" => cmd_native_nft_holding(),
+        "native-listing-holding" => cmd_native_listing_holding(),
         _ => Err(format!(
-            "usage: e2e-chain-helper <logical-txid|header-info|build-block|verify-receipt|bump-plan>"
+            "usage: e2e-chain-helper <logical-txid|header-info|build-block|verify-receipt|bump-plan|paged-txid|native-nft-holding|native-listing-holding>"
         )),
     };
     match res {

@@ -382,20 +382,6 @@
   </aside>
 
   <div class="drops-main">
-    <section class="drops-header">
-      <div class="drops-head-copy">
-        <div class="drops-eyebrow-row">
-          <span class="badge badge-zk">ZK-Verified Drops</span>
-          <span class="badge badge-sun">Non-Custodial</span>
-        </div>
-        <h2 class="drops-title">Launchpad Drops</h2>
-        <p class="drops-sub">
-          Discover original collections launched exclusively on Pylon Launchpad with live supply
-          progress, fair mint caps, and synced countdowns.
-        </p>
-      </div>
-    </section>
-
     {#if dropsConfigured === false || notConfigured}
       <div class="notice-card" role="status" data-testid="drops-unconfigured">
         <div class="notice-icon" aria-hidden="true">✦</div>
@@ -715,53 +701,6 @@
     min-width: 0;
   }
 
-  /* Hero card with subtle soft dot-grid texture */
-  .drops-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 1rem;
-    flex-wrap: wrap;
-    padding: 1.15rem 1.35rem;
-    background-color: #ffffff;
-    background-image: radial-gradient(rgba(24, 24, 27, 0.09) 1px, transparent 1px);
-    background-size: 16px 16px;
-    border: 2px solid #18181b;
-    border-radius: 16px;
-    box-shadow: 3px 3px 0 #18181b;
-  }
-
-  .drops-head-copy {
-    display: flex;
-    flex-direction: column;
-    gap: 0.38rem;
-    max-width: 62ch;
-    min-width: 0;
-  }
-
-  .drops-eyebrow-row {
-    display: flex;
-    align-items: center;
-    gap: 0.45rem;
-    flex-wrap: wrap;
-  }
-
-  .drops-title {
-    margin: 0;
-    font-size: clamp(1.35rem, 2.4vw, 1.75rem);
-    font-weight: 800;
-    letter-spacing: -0.025em;
-    line-height: 1.15;
-    color: #18181b;
-  }
-
-  .drops-sub {
-    margin: 0;
-    font-size: 0.89rem;
-    color: #52525b;
-    line-height: 1.48;
-  }
-
   /* Sunny Pixel Studio badges */
   .badge {
     display: inline-flex;
@@ -784,8 +723,7 @@
     flex: none;
   }
 
-  .badge-live,
-  .badge-sun {
+  .badge-live {
     background: #facc15;
     color: #18181b;
   }
@@ -1371,10 +1309,6 @@
   }
 
   @media (max-width: 560px) {
-    .drops-header {
-      padding: 1rem;
-    }
-
     .sidebar-controls {
       grid-template-columns: 1fr;
     }

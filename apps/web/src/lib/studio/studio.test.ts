@@ -10,12 +10,17 @@ import {
   DEFAULT_CATEGORY_NAMES,
   DEFAULT_MAX_HISTORY,
   DEFAULT_PALETTE,
+  STUDIO_DRAFT_DB_NAME,
+  STUDIO_DRAFT_DB_VERSION,
+  STUDIO_DRAFT_KEY,
+  STUDIO_DRAFT_STORE_NAME,
   TraitHistoryMap,
   applyDab,
   base64ToBytes,
   bytesToBase64,
   canRedo,
   canUndo,
+  clearStudioDraft,
   cloneRgba,
   compositeRgbaBuffers,
   computePixelExportSize,
@@ -29,11 +34,13 @@ import {
   hexToRgba,
   importStudioProjectZip,
   interpolateStrokePoints,
+  loadStudioDraft,
   mirrorX,
   pushHistory,
   redoHistory,
   rgbaToHex,
   samplePixelHex,
+  saveStudioDraft,
   smoothPoint,
   undoHistory,
   type RgbaBuffer,
@@ -427,5 +434,212 @@ describe("Parano1d asset-media PNG limits", () => {
     expect(cappedCollection.width).toBeLessThanOrEqual(MAX_PNG_DIMENSION_COLLECTION);
     expect(cappedCollection.height).toBeLessThanOrEqual(MAX_PNG_DIMENSION_COLLECTION);
     expect(cappedCollection).toEqual({ width: 512, height: 256, scale: 8 });
+  });
+});
+
+describe("studio draft persistence", () => {
+  it("exposes expected IndexedDB schema constants", () => {
+    expect(STUDIO_DRAFT_DB_NAME).toBe("pylon-launchpad-studio");
+    expect(STUDIO_DRAFT_DB_VERSION).toBe(1);
+    expect(STUDIO_DRAFT_STORE_NAME).toBe("drafts");
+    expect(STUDIO_DRAFT_KEY).toBe("current");
+  });
+
+  it("round-trips drafts, reconstructs dataUrl from PNG bytes, keeps dataUrl when bytes absent, and excludes unknown fields", async () => {
+    await clearStudioDraft();
+    expect(await loadStudioDraft()).toBeNull();
+
+    const project = createDefaultStudioProject("pixel", 32);
+    project.config.name = "Sunny Robots";
+    const bgCat = project.categories[0]!;
+    const bodyCat = project.categories[1]!;
+
+    const pngBytes = makeMinimalPng(32, 32, 42);
+    const vWithBytes = createVariant(
+      bgCat.id,
+      "Sky",
+      32,
+      32,
+      "data:image/png;base64,OLD_DUPLICATE",
+      60,
+    );
+    const vDataUrlOnly = createVariant(
+      bodyCat.id,
+      "Bot",
+      32,
+      32,
+      "data:image/png;base64,KEEP_ME",
+      40,
+    );
+    bgCat.variants.push(vWithBytes);
+    bodyCat.variants.push(vDataUrlOnly);
+    project.exclusions.push({
+      id: "ex-draft-1",
+      sourceVariantId: vWithBytes.id,
+      targetVariantId: vDataUrlOnly.id,
+      reason: "test",
+    });
+
+    const inputBytesMap: Record<string, Uint8Array> = {
+      [vWithBytes.id]: new Uint8Array(pngBytes),
+    };
+
+    const extraData = {
+      project,
+      traitVisibility: { [bgCat.id]: true, [bodyCat.id]: false },
+      activeVariantByCategory: { [bgCat.id]: vWithBytes.id, [bodyCat.id]: vDataUrlOnly.id },
+      pngBytesByVariantId: inputBytesMap,
+      historyMap: { shouldNotPersist: true },
+      secretToken: "nope",
+    };
+
+    await saveStudioDraft(extraData);
+
+    // Mutate caller buffer after saving to verify defensive copy.
+    inputBytesMap[vWithBytes.id]![0] = 0;
+
+    const loaded = await loadStudioDraft();
+    expect(loaded).not.toBeNull();
+    expect(loaded!.version).toBe(1);
+    expect(typeof loaded!.savedAt).toBe("string");
+    expect(loaded!.project.config.name).toBe("Sunny Robots");
+    expect(loaded!.project.config.mode).toBe("pixel");
+    expect(loaded!.project.categories.length).toBe(project.categories.length);
+    expect(loaded!.project.exclusions).toEqual(project.exclusions);
+    expect(loaded!.traitVisibility).toEqual({ [bgCat.id]: true, [bodyCat.id]: false });
+    expect(loaded!.activeVariantByCategory).toEqual({
+      [bgCat.id]: vWithBytes.id,
+      [bodyCat.id]: vDataUrlOnly.id,
+    });
+    expect(loaded!.pngBytesByVariantId[vWithBytes.id]).toEqual(pngBytes);
+    expect(loaded!.project.categories[0]!.variants[0]!.dataUrl).toBe(
+      `data:image/png;base64,${bytesToBase64(pngBytes)}`,
+    );
+    expect(loaded!.project.categories[1]!.variants[0]!.dataUrl).toBe(
+      "data:image/png;base64,KEEP_ME",
+    );
+    expect("historyMap" in loaded!).toBe(false);
+    expect("secretToken" in loaded!).toBe(false);
+
+    await clearStudioDraft();
+    expect(await loadStudioDraft()).toBeNull();
+  });
+
+  it("strips duplicate dataUrl inside persisted IndexedDB record when PNG bytes are present", async () => {
+    await clearStudioDraft();
+
+    let storedRecord: unknown = null;
+    const originalIndexedDb = globalThis.indexedDB;
+    const fakeStore = {
+      put(value: unknown) {
+        storedRecord = value;
+        const req: { onerror: (() => void) | null } = { onerror: null };
+        return req;
+      },
+      get() {
+        const req: {
+          result: unknown;
+          onsuccess: (() => void) | null;
+          onerror: (() => void) | null;
+        } = {
+          result: storedRecord,
+          onsuccess: null,
+          onerror: null,
+        };
+        queueMicrotask(() => req.onsuccess?.());
+        return req;
+      },
+      delete() {
+        storedRecord = null;
+        const req: { onerror: (() => void) | null } = { onerror: null };
+        return req;
+      },
+    };
+    const fakeDb = {
+      objectStoreNames: { contains: () => true },
+      createObjectStore: () => fakeStore,
+      transaction() {
+        const tx: {
+          objectStore: () => typeof fakeStore;
+          oncomplete: (() => void) | null;
+          onerror: (() => void) | null;
+          onabort: (() => void) | null;
+        } = {
+          objectStore: () => fakeStore,
+          oncomplete: null,
+          onerror: null,
+          onabort: null,
+        };
+        queueMicrotask(() => tx.oncomplete?.());
+        return tx;
+      },
+      close() {},
+    };
+    const fakeFactory = {
+      open() {
+        const req: {
+          result: typeof fakeDb;
+          onupgradeneeded: (() => void) | null;
+          onsuccess: (() => void) | null;
+          onerror: (() => void) | null;
+          onblocked: (() => void) | null;
+        } = {
+          result: fakeDb,
+          onupgradeneeded: null,
+          onsuccess: null,
+          onerror: null,
+          onblocked: null,
+        };
+        queueMicrotask(() => {
+          req.onupgradeneeded?.();
+          req.onsuccess?.();
+        });
+        return req;
+      },
+    };
+
+    Object.defineProperty(globalThis, "indexedDB", {
+      value: fakeFactory,
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      const project = createDefaultStudioProject("freehand", 512);
+      const cat = project.categories[0]!;
+      const pngBytes = makeMinimalPng(512, 512, 99);
+      const v = createVariant(cat.id, "Brush Stroke", 512, 512, "data:image/png;base64,DUP", 10);
+      cat.variants.push(v);
+
+      await saveStudioDraft({
+        project,
+        traitVisibility: { [cat.id]: true },
+        activeVariantByCategory: { [cat.id]: v.id },
+        pngBytesByVariantId: { [v.id]: pngBytes },
+      });
+
+      const persisted = storedRecord as {
+        version: number;
+        project: { categories: Array<{ variants: Array<{ dataUrl: string }> }> };
+      };
+      expect(persisted.version).toBe(1);
+      expect(persisted.project.categories[0]!.variants[0]!.dataUrl).toBe("");
+
+      const loaded = await loadStudioDraft();
+      expect(loaded).not.toBeNull();
+      expect(loaded!.project.categories[0]!.variants[0]!.dataUrl).toBe(
+        `data:image/png;base64,${bytesToBase64(pngBytes)}`,
+      );
+
+      await clearStudioDraft();
+      expect(storedRecord).toBeNull();
+      expect(await loadStudioDraft()).toBeNull();
+    } finally {
+      Object.defineProperty(globalThis, "indexedDB", {
+        value: originalIndexedDb,
+        configurable: true,
+        writable: true,
+      });
+    }
   });
 });

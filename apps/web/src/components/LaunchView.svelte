@@ -36,7 +36,6 @@
     fetchChainStatus,
     loadLatestLaunchSession,
     parseNoidToMicronoid,
-    parseSecretHexToBytes,
     retryPendingPublishes,
     RpcClientError,
     runLaunchQueue,
@@ -50,10 +49,10 @@
     type MediaPublishRecord,
     type QueueStep,
     type SavedReceiptRecord,
-    type WalletCredentials,
     type WalletMode,
   } from "../lib/launch";
-  import { disposeProverWorker, getProverClient } from "../lib/prover";
+  import { getProverClient } from "../lib/prover";
+  import { walletStore } from "../lib/wallet";
   import { bytesToBase64 } from "../lib/studio";
 
   interface Props {
@@ -71,11 +70,15 @@
   let persistenceError = $state<string | null>(null);
   let restoredAssetsByHash = $state<Record<string, MediaAssetBytes>>({});
 
-  // Non-custodial wallet state (in-memory only; wiped on lock/destroy)
+  // Shared non-custodial wallet state (in-memory only; wiped on lock)
   let walletMode = $state<WalletMode>("master");
   let addressIndexInput = $state(0);
   let rawSecretHex = $state("");
-  let wallet = $state<WalletCredentials | null>(null);
+  let wallet = $derived(
+    walletStore.unlocked && walletStore.address
+      ? { address: walletStore.address, mode: walletStore.mode, addressIndex: walletStore.addressIndex }
+      : null,
+  );
   let walletBusy = $state(false);
   let walletError = $state<string | null>(null);
   let walletNotice = $state<string | null>(null);
@@ -308,13 +311,6 @@
     };
   }
 
-  function clearCurrentWallet(): void {
-    if (wallet) {
-      wipeBytes(wallet.secret);
-      wallet = null;
-    }
-  }
-
   function buildSessionSnapshot(state: {
     collectionId?: string;
     steps: QueueStep[];
@@ -532,33 +528,17 @@
     walletNotice = null;
     walletBusy = true;
 
-    let parsedSecret: Uint8Array | null = null;
     const rawCopy = rawSecretHex;
     // Immediately clear text input so the hex string does not linger in DOM state.
     rawSecretHex = "";
 
     try {
-      parsedSecret = parseSecretHexToBytes(rawCopy);
       const validIndex =
         walletMode === "master" ? validateAddressIndexInput(Number(addressIndexInput)) : 0;
-
-      const prover = await getProverClient();
-      const address =
-        walletMode === "master"
-          ? await prover.deriveAddressFromMaster(parsedSecret, validIndex)
-          : await prover.deriveAddress(parsedSecret);
-
-      clearCurrentWallet();
-      wallet = {
-        mode: walletMode,
-        secret: parsedSecret,
-        addressIndex: validIndex,
-        address,
-      };
-      parsedSecret = null;
+      await walletStore.unlockWithSecret(rawCopy, walletMode, validIndex);
+      void walletStore.refreshBalance();
       walletNotice = `Unlocked in Web Worker memory (${walletMode === "master" ? `index ${validIndex}` : "direct spend"}).`;
     } catch (err: unknown) {
-      wipeBytes(parsedSecret);
       walletError = err instanceof Error ? err.message : "Failed to unlock wallet.";
     } finally {
       walletBusy = false;
@@ -571,28 +551,14 @@
     walletBusy = true;
     rawSecretHex = "";
 
-    let generated: Uint8Array | null = null;
     try {
-      const prover = await getProverClient();
-      generated = await prover.generateSecret();
       const validIndex =
         walletMode === "master" ? validateAddressIndexInput(Number(addressIndexInput)) : 0;
-      const address =
-        walletMode === "master"
-          ? await prover.deriveAddressFromMaster(generated, validIndex)
-          : await prover.deriveAddress(generated);
-
-      clearCurrentWallet();
-      wallet = {
-        mode: walletMode,
-        secret: generated,
-        addressIndex: validIndex,
-        address,
-      };
-      generated = null;
+      // Generated key is kept inside shared memory only; raw hex is discarded here.
+      await walletStore.generateWallet(walletMode, validIndex);
+      void walletStore.refreshBalance();
       walletNotice = "Disposable local test wallet generated inside Web Worker (in-memory only).";
     } catch (err: unknown) {
-      wipeBytes(generated);
       walletError = err instanceof Error ? err.message : "Could not generate disposable wallet.";
     } finally {
       walletBusy = false;
@@ -602,8 +568,7 @@
   function handleLockAndWipe(): void {
     rawSecretHex = "";
     walletError = null;
-    clearCurrentWallet();
-    disposeProverWorker();
+    walletStore.lockAndWipe();
     walletNotice = "Secret buffer zeroed and prover Worker terminated.";
   }
 
@@ -890,39 +855,46 @@
       return;
     }
 
+    const auth = walletStore.getWalletAuthParams();
+    if (!auth) {
+      launchError = "Unlock your wallet first.";
+      return;
+    }
     isLaunching = true;
     try {
       const prover = await getProverClient();
-      const result = await runLaunchQueue({
-        steps: stepsToRun,
-        prover,
-        wallet,
-        callRpcFn: (method, params) => callRpcOrThrow(method, params),
-        publishFn: callPublishMedia,
-        mediaAssetsByHash,
-        initialReceipts: receipts,
-        initialPublishQueue: publishQueue,
-        initialCollectionId: capturedCollectionId ?? undefined,
-        onPersistSession: async (state) => {
-          await persistSnapshot(state);
-        },
-        onUpdate: (updated) => {
-          queueSteps = updated.map((s) => ({ ...s }));
-          const foundCol = updated.find((s) => s.collectionId)?.collectionId;
-          if (foundCol) capturedCollectionId = foundCol;
-        },
-        onReceiptSaved: (nextReceipts) => {
-          receipts = nextReceipts.map((r) => ({ ...r, metadataHashes: [...r.metadataHashes] }));
-        },
-        onPublishUpdate: (nextQueue) => {
-          publishQueue = nextQueue.map((p) => ({ ...p }));
-        },
-        maxTipRetries: 3,
-        pollIntervalMs: 1500,
-        maxPollAttempts: 20,
-        publishMaxRetries: 3,
-        publishBaseDelayMs: 300,
-      });
+      const result = await walletStore.withProving("Proving launch queue…", () =>
+        runLaunchQueue({
+          steps: stepsToRun,
+          prover,
+          wallet: auth,
+          callRpcFn: (method, params) => callRpcOrThrow(method, params),
+          publishFn: callPublishMedia,
+          mediaAssetsByHash,
+          initialReceipts: receipts,
+          initialPublishQueue: publishQueue,
+          initialCollectionId: capturedCollectionId ?? undefined,
+          onPersistSession: async (state) => {
+            await persistSnapshot(state);
+          },
+          onUpdate: (updated) => {
+            queueSteps = updated.map((s) => ({ ...s }));
+            const foundCol = updated.find((s) => s.collectionId)?.collectionId;
+            if (foundCol) capturedCollectionId = foundCol;
+          },
+          onReceiptSaved: (nextReceipts) => {
+            receipts = nextReceipts.map((r) => ({ ...r, metadataHashes: [...r.metadataHashes] }));
+          },
+          onPublishUpdate: (nextQueue) => {
+            publishQueue = nextQueue.map((p) => ({ ...p }));
+          },
+          maxTipRetries: 3,
+          pollIntervalMs: 1500,
+          maxPollAttempts: 20,
+          publishMaxRetries: 3,
+          publishBaseDelayMs: 300,
+        }),
+      );
 
       queueSteps = result.steps.map((s) => ({ ...s }));
       receipts = result.receipts.map((r) => ({ ...r, metadataHashes: [...r.metadataHashes] }));
@@ -960,6 +932,7 @@
       rpcErrorInfo = classifyErrorBanner(err);
       launchError = err instanceof Error ? err.message : "Launch execution failed.";
     } finally {
+      wipeBytes(auth.secret);
       isLaunching = false;
     }
   }
@@ -1045,7 +1018,7 @@
   });
 
   onDestroy(() => {
-    clearCurrentWallet();
+    // Shared wallet remains unlocked across stage switches; only Lock & Wipe clears it.
   });
 </script>
 
@@ -1283,6 +1256,7 @@
               type="button"
               class="btn btn-danger-ghost btn-sm"
               data-testid="launch-lock-btn"
+              disabled={isLaunching || walletStore.isProving}
               onclick={handleLockAndWipe}
             >
               Lock &amp; Wipe

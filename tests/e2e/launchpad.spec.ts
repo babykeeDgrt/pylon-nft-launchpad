@@ -514,6 +514,165 @@ test.describe("Pylon NFT Launchpad E2E (native parano1d-media + real WASM ZK pro
     expect(unexpectedConsoleErrors).toEqual([]);
   });
 
+  test("persists Studio canvas drawings in IndexedDB across reloads and stays cleared after Clear Project", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    // Stub external Google Fonts so offline/slow egress does not stall reloads or emit net::ERR_TIMED_OUT.
+    await page.route(/https:\/\/fonts\.(googleapis|gstatic)\.com\//, (route) =>
+      route.fulfill({ status: 200, contentType: "text/css", body: "" }),
+    );
+
+    async function countOpaquePixels(): Promise<number> {
+      return page.getByTestId("studio-canvas").evaluate((el) => {
+        const canvas = el as HTMLCanvasElement;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) return -1;
+        const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+        let count = 0;
+        for (let i = 3; i < data.length; i += 4) {
+          if (data[i]! > 0) count += 1;
+        }
+        return count;
+      });
+    }
+
+    async function readStudioDraftRecord(): Promise<{
+      exists: boolean;
+      hasHistoryMap: boolean;
+      byteEntryCount: number;
+      strippedDataUrlCount: number;
+    }> {
+      return page.evaluate(
+        () =>
+          new Promise((resolve, reject) => {
+            const req = indexedDB.open("pylon-launchpad-studio", 1);
+            req.onerror = () => reject(req.error);
+            req.onupgradeneeded = () => {
+              const db = req.result;
+              if (!db.objectStoreNames.contains("drafts")) {
+                db.createObjectStore("drafts");
+              }
+            };
+            req.onsuccess = () => {
+              const db = req.result;
+              const tx = db.transaction("drafts", "readonly");
+              const getReq = tx.objectStore("drafts").get("current");
+              getReq.onerror = () => {
+                db.close();
+                reject(getReq.error);
+              };
+              getReq.onsuccess = () => {
+                const val = getReq.result as
+                  | {
+                      historyMap?: unknown;
+                      pngBytesByVariantId?: Record<string, Uint8Array>;
+                      project?: {
+                        categories?: Array<{
+                          variants?: Array<{ id: string; dataUrl: string }>;
+                        }>;
+                      };
+                    }
+                  | undefined;
+                db.close();
+                if (!val) {
+                  resolve({
+                    exists: false,
+                    hasHistoryMap: false,
+                    byteEntryCount: 0,
+                    strippedDataUrlCount: 0,
+                  });
+                  return;
+                }
+                const byteMap = val.pngBytesByVariantId ?? {};
+                const byteEntryCount = Object.keys(byteMap).length;
+                let strippedDataUrlCount = 0;
+                for (const cat of val.project?.categories ?? []) {
+                  for (const v of cat.variants ?? []) {
+                    if (byteMap[v.id] && v.dataUrl === "") {
+                      strippedDataUrlCount += 1;
+                    }
+                  }
+                }
+                resolve({
+                  exists: true,
+                  hasHistoryMap: "historyMap" in val,
+                  byteEntryCount,
+                  strippedDataUrlCount,
+                });
+              };
+            };
+          }),
+      );
+    }
+
+    await page.goto(`${appServer.baseUrl}/#/studio`, { waitUntil: "networkidle" });
+    await page.waitForTimeout(500);
+
+    // No eager write of an empty default draft on initial load.
+    expect((await readStudioDraftRecord()).exists).toBe(false);
+
+    const canvas = page.getByTestId("studio-canvas");
+    await expect(canvas).toBeVisible();
+    expect(await countOpaquePixels()).toBe(0);
+
+    // 1. Draw a visible stroke in freehand mode.
+    await page.getByTestId("studio-mode-freehand").click();
+    await page.getByTestId("studio-color-input").fill("#f59e0b");
+    await drawStrokeOnCanvas(canvas, [0.2, 0.25], [0.75, 0.35]);
+    const firstPixels = await countOpaquePixels();
+    expect(firstPixels).toBeGreaterThan(50);
+
+    // 2. Wait for debounced IndexedDB save and verify compact schema (no historyMap, stripped dataUrl).
+    await expect
+      .poll(readStudioDraftRecord, { timeout: 5_000 })
+      .toEqual({
+        exists: true,
+        hasHistoryMap: false,
+        byteEntryCount: 1,
+        strippedDataUrlCount: 1,
+      });
+
+    // 3. Reload and confirm restored artwork renders immediately.
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(canvas).toBeVisible();
+    await expect.poll(countOpaquePixels, { timeout: 10_000 }).toBe(firstPixels);
+
+    // 4. Draw a second stroke on the restored canvas without wiping the first stroke.
+    await page.getByTestId("studio-color-input").fill("#38bdf8");
+    await drawStrokeOnCanvas(canvas, [0.2, 0.65], [0.75, 0.75]);
+    const combinedPixels = await countOpaquePixels();
+    expect(combinedPixels).toBeGreaterThan(firstPixels + 50);
+
+    await page.waitForTimeout(500);
+    await page.reload({ waitUntil: "networkidle" });
+    await expect(canvas).toBeVisible();
+    await expect.poll(countOpaquePixels, { timeout: 10_000 }).toBe(combinedPixels);
+
+    // 5. Clear Project via Project menu -> canvas & IndexedDB draft both cleared.
+    await page.getByTestId("studio-project-menu-btn").click();
+    await page.getByTestId("studio-clear-project").click();
+    await expect.poll(countOpaquePixels, { timeout: 5_000 }).toBe(0);
+    await expect
+      .poll(async () => (await readStudioDraftRecord()).exists, { timeout: 5_000 })
+      .toBe(false);
+
+    // 6. Reload again -> canvas stays empty and draft stays absent.
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForTimeout(500);
+    await expect(canvas).toBeVisible();
+    expect(await countOpaquePixels()).toBe(0);
+    expect((await readStudioDraftRecord()).exists).toBe(false);
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
   test("live read-only paranoid_getChainInfo check via Hono /api/rpc (when .env keys set)", async () => {
     loadDotEnvIfPresent();
     const liveConfig = loadConfig(process.env);

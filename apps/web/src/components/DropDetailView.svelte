@@ -56,15 +56,14 @@
     constructAndVerifyReceipt,
     hexToBytes,
     parseNoidToMicronoid,
-    parseSecretHexToBytes,
     RpcClientError,
     toProverOperationPlan,
     validateAddressIndexInput,
     wipeBytes,
-    type WalletCredentials,
     type WalletMode,
   } from "../lib/launch";
-  import { disposeProverWorker, getProverClient } from "../lib/prover";
+  import { getProverClient } from "../lib/prover";
+  import { walletStore } from "../lib/wallet";
 
   interface Props {
     collectionId: string;
@@ -98,11 +97,15 @@
   let eligibilityLoading = $state(false);
   let eligibility = $state<DropBuyerEligibility | null>(null);
 
-  // Non-custodial in-memory wallet (buyer OR creator signing)
+  // Shared non-custodial in-memory wallet (buyer OR creator signing)
   let walletMode = $state<WalletMode>("spend");
   let addressIndexInput = $state(0);
   let rawSecretHex = $state("");
-  let wallet = $state<WalletCredentials | null>(null);
+  let wallet = $derived(
+    walletStore.unlocked && walletStore.address
+      ? { address: walletStore.address, mode: walletStore.mode, addressIndex: walletStore.addressIndex }
+      : null,
+  );
   let walletBusy = $state(false);
   let walletError = $state<string | null>(null);
 
@@ -361,34 +364,18 @@
     }
   }
 
-  function clearCurrentWallet(): void {
-    if (wallet) {
-      wipeBytes(wallet.secret);
-      wallet = null;
-    }
-  }
-
   async function handleUnlockWallet(): Promise<void> {
     walletError = null;
     walletBusy = true;
     const rawCopy = rawSecretHex;
     rawSecretHex = "";
-    let parsed: Uint8Array | null = null;
     try {
-      parsed = parseSecretHexToBytes(rawCopy);
       const idx = walletMode === "master" ? validateAddressIndexInput(Number(addressIndexInput)) : 0;
-      const prover = await getProverClient();
-      const address =
-        walletMode === "master"
-          ? await prover.deriveAddressFromMaster(parsed, idx)
-          : await prover.deriveAddress(parsed);
-      clearCurrentWallet();
-      wallet = { mode: walletMode, secret: parsed, addressIndex: idx, address };
-      parsed = null;
-      eligibilityAddress = address;
-      void loadDetail(address);
+      const unlocked = await walletStore.unlockWithSecret(rawCopy, walletMode, idx);
+      eligibilityAddress = unlocked.address;
+      void walletStore.refreshBalance();
+      void loadDetail(unlocked.address);
     } catch (err: unknown) {
-      wipeBytes(parsed);
       walletError = err instanceof Error ? err.message : "Failed to unlock wallet.";
     } finally {
       walletBusy = false;
@@ -398,8 +385,7 @@
   function handleLockWallet(): void {
     rawSecretHex = "";
     walletError = null;
-    clearCurrentWallet();
-    disposeProverWorker();
+    walletStore.lockAndWipe();
   }
 
   function toggleSerialSelection(serial: number): void {
@@ -426,88 +412,95 @@
     label: string;
     onRetry?: (message: string) => void;
   }): Promise<{ txid: string; receiptHex: string }> {
-    if (!wallet) throw new Error("Unlock your wallet first.");
+    const auth = walletStore.getWalletAuthParams();
+    if (!auth) throw new Error("Unlock your wallet first.");
     const prover = await getProverClient();
     const maxTipRetries = 3;
 
-    for (let attempt = 0; attempt <= maxTipRetries; attempt += 1) {
-      try {
-        const canonical = canonicalNativeRequest(params.request);
-        const plan = await callRpcOrThrow<NativeClientPlan>("paranoid_prepareNativeIntent", [
-          wallet.address,
-          canonical,
-          null,
-        ]);
-        const operationPlan = toProverOperationPlan(plan);
-        const proved =
-          wallet.mode === "master"
-            ? await prover.proveNativeIntentFromMaster(
-                wallet.secret,
-                wallet.addressIndex,
-                operationPlan,
-              )
-            : await prover.proveNativeIntent(wallet.secret, operationPlan);
+    try {
+      return await walletStore.withProving(`Proving ${params.label}…`, async () => {
+        for (let attempt = 0; attempt <= maxTipRetries; attempt += 1) {
+          try {
+            const canonical = canonicalNativeRequest(params.request);
+            const plan = await callRpcOrThrow<NativeClientPlan>("paranoid_prepareNativeIntent", [
+              auth.address,
+              canonical,
+              null,
+            ]);
+            const operationPlan = toProverOperationPlan(plan);
+            const proved =
+              auth.mode === "master"
+                ? await prover.proveNativeIntentFromMaster(
+                    auth.secret,
+                    auth.addressIndex,
+                    operationPlan,
+                  )
+                : await prover.proveNativeIntent(auth.secret, operationPlan);
 
-        const intentHex = proved.authorized_intent_hex;
-        const lower = intentHex.trim().toLowerCase();
-        if (!lower.startsWith(NOIDNT21_HEX_PREFIX) && !lower.startsWith(NOIDTO21_HEX_PREFIX)) {
-          throw new Error("Prover returned invalid intent magic.");
-        }
+            const intentHex = proved.authorized_intent_hex;
+            const lower = intentHex.trim().toLowerCase();
+            if (!lower.startsWith(NOIDNT21_HEX_PREFIX) && !lower.startsWith(NOIDTO21_HEX_PREFIX)) {
+              throw new Error("Prover returned invalid intent magic.");
+            }
 
-        const txid = await callRpcOrThrow<string>("paranoid_submitTxIntent", [intentHex]);
-        let confirmedTx: Record<string, unknown> | null = null;
-        for (let poll = 0; poll < 20; poll += 1) {
-          if (poll > 0) {
-            await new Promise((resolve) => setTimeout(resolve, 1200));
+            const txid = await callRpcOrThrow<string>("paranoid_submitTxIntent", [intentHex]);
+            let confirmedTx: Record<string, unknown> | null = null;
+            for (let poll = 0; poll < 20; poll += 1) {
+              if (poll > 0) {
+                await new Promise((resolve) => setTimeout(resolve, 1200));
+              }
+              const tx = await callRpcOrThrow<Record<string, unknown> | null>("paranoid_getTx", [txid]);
+              if (
+                tx &&
+                (tx.confirmed === true ||
+                  (typeof tx.confirmations === "number" && tx.confirmations >= 1) ||
+                  (typeof tx.height === "number" && tx.height > 0) ||
+                  (typeof tx.block_height === "number" && tx.block_height > 0))
+              ) {
+                confirmedTx = tx;
+                break;
+              }
+            }
+
+            if (!confirmedTx) {
+              throw new Error(`${params.label}: tx ${txid} not confirmed in time.`);
+            }
+
+            const receipt = await constructAndVerifyReceipt({
+              txid,
+              stepKind: params.stepKind,
+              metadataHashes: [],
+              authorizedIntentBytes: hexToBytes(intentHex),
+              prover: {
+                buildReceipt: prover.buildReceipt.bind(prover),
+                headerFromRpc: prover.headerFromRpc.bind(prover),
+              },
+              callRpcFn: (method, p) => callRpcOrThrow(method, p),
+              prefetchedTx: confirmedTx as unknown as (TxInfo & { receipt_hex?: string }),
+            });
+
+            return { txid, receiptHex: receipt.receiptHex };
+          } catch (err: unknown) {
+            const isTipChanged =
+              err instanceof RpcClientError && err.classified.kind === "tip_changed";
+            if (isTipChanged && attempt < maxTipRetries) {
+              const msg = `${params.label}: chain tip changed (-32041), retrying…`;
+              if (params.onRetry) {
+                params.onRetry(msg);
+              } else {
+                buyProgress = [...buyProgress, msg];
+              }
+              continue;
+            }
+            throw err;
           }
-          const tx = await callRpcOrThrow<Record<string, unknown> | null>("paranoid_getTx", [txid]);
-          if (
-            tx &&
-            (tx.confirmed === true ||
-              (typeof tx.confirmations === "number" && tx.confirmations >= 1) ||
-              (typeof tx.height === "number" && tx.height > 0) ||
-              (typeof tx.block_height === "number" && tx.block_height > 0))
-          ) {
-            confirmedTx = tx;
-            break;
-          }
         }
 
-        if (!confirmedTx) {
-          throw new Error(`${params.label}: tx ${txid} not confirmed in time.`);
-        }
-
-        const receipt = await constructAndVerifyReceipt({
-          txid,
-          stepKind: params.stepKind,
-          metadataHashes: [],
-          authorizedIntentBytes: hexToBytes(intentHex),
-          prover: {
-            buildReceipt: prover.buildReceipt.bind(prover),
-            headerFromRpc: prover.headerFromRpc.bind(prover),
-          },
-          callRpcFn: (method, p) => callRpcOrThrow(method, p),
-          prefetchedTx: confirmedTx as unknown as (TxInfo & { receipt_hex?: string }),
-        });
-
-        return { txid, receiptHex: receipt.receiptHex };
-      } catch (err: unknown) {
-        const isTipChanged =
-          err instanceof RpcClientError && err.classified.kind === "tip_changed";
-        if (isTipChanged && attempt < maxTipRetries) {
-          const msg = `${params.label}: chain tip changed (-32041), retrying…`;
-          if (params.onRetry) {
-            params.onRetry(msg);
-          } else {
-            buyProgress = [...buyProgress, msg];
-          }
-          continue;
-        }
-        throw err;
-      }
+        throw new Error(`${params.label}: exhausted retries.`);
+      });
+    } finally {
+      wipeBytes(auth.secret);
     }
-
-    throw new Error(`${params.label}: exhausted retries.`);
   }
 
   async function handleBuyCheckout(): Promise<void> {
@@ -936,7 +929,6 @@
         wallet.address,
       ).catch(() => undefined);
     }
-    clearCurrentWallet();
   });
 </script>
 
@@ -1211,7 +1203,7 @@
                 type="button"
                 class="dd-btn dd-btn-danger dd-btn-sm"
                 data-testid="drop-lock-btn"
-                disabled={isBuying}
+                disabled={isBuying || walletStore.isProving}
                 onclick={handleLockWallet}
               >
                 Lock &amp; Wipe
