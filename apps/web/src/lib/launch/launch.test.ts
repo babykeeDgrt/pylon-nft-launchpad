@@ -260,7 +260,16 @@ describe("rpc helpers & receipt construction", () => {
             canonical: true,
             confirmed: true,
             error: null,
-            authenticated_summary: { height: 100, tx_position: 1 },
+            authenticated_summary: {
+              txid,
+              claimed_height: 100,
+              confirmed_unix: 1_700_000_000,
+              tx_index: 1,
+              tx_count: 2,
+              fee_micronoid: 100_000,
+              inputs: [],
+              outputs: [],
+            },
           } as never;
         }
         throw new Error(`Unexpected ${method}`);
@@ -269,6 +278,7 @@ describe("rpc helpers & receipt construction", () => {
 
     expect(ok.verified).toBe(true);
     expect(ok.receiptHex).toBe(MOCK_RECEIPT_HEX);
+    expect(ok.checkedHeight).toBe(100);
     expect(ok.txIndex).toBe(1);
     expect(ok.txCount).toBe(2);
     expect(headerByHashCalls).toEqual([blockHash, parentHash]);
@@ -391,6 +401,222 @@ describe("rpc helpers & receipt construction", () => {
         },
       }),
     ).rejects.toThrow(/Parent hash mismatch/);
+  });
+
+  it("uses upstream authenticated_summary fields and ignores legacy field names", async () => {
+    const txid = "aa".repeat(32);
+    const blockHash = "bb".repeat(32);
+    const parentHash = "dd".repeat(32);
+    const rawBlockHeaderHex = `${parentHash}${"00".repeat(180)}`;
+    const rawParentHeaderHex = "11".repeat(212);
+    const buildReceipt = vi.fn(async () => MOCK_RECEIPT_BYTES);
+    const headerFromRpc = vi.fn(async () => new Uint8Array(212));
+
+    // Reject if merkle_valid === false
+    await expect(
+      constructAndVerifyReceipt({
+        txid,
+        stepKind: "create_collection",
+        metadataHashes: [HASH_COL],
+        authorizedIntentBytes: new Uint8Array(),
+        prover: { buildReceipt, headerFromRpc },
+        prefetchedTx: {
+          tx_hash: txid,
+          height: 100,
+          block_hash: blockHash,
+          tx_position: 0,
+          receipt_hex: MOCK_RECEIPT_HEX,
+        },
+        callRpcFn: async () =>
+          ({ merkle_valid: false, canonical: true, confirmed: true, error: null }) as never,
+      }),
+    ).rejects.toThrow(/merkle_valid=false/);
+
+    // Reject if confirmed === false
+    await expect(
+      constructAndVerifyReceipt({
+        txid,
+        stepKind: "create_collection",
+        metadataHashes: [HASH_COL],
+        authorizedIntentBytes: new Uint8Array(),
+        prover: { buildReceipt, headerFromRpc },
+        prefetchedTx: {
+          tx_hash: txid,
+          height: 100,
+          block_hash: blockHash,
+          tx_position: 0,
+          receipt_hex: MOCK_RECEIPT_HEX,
+        },
+        callRpcFn: async () =>
+          ({ merkle_valid: true, canonical: true, confirmed: false, error: null }) as never,
+      }),
+    ).rejects.toThrow(/confirmed=false/);
+
+    // Reject if authenticated_summary.txid does not match requested txid
+    await expect(
+      constructAndVerifyReceipt({
+        txid,
+        stepKind: "create_collection",
+        metadataHashes: [HASH_COL],
+        authorizedIntentBytes: new Uint8Array(),
+        prover: { buildReceipt, headerFromRpc },
+        prefetchedTx: {
+          tx_hash: txid,
+          height: 100,
+          block_hash: blockHash,
+          tx_position: 0,
+          receipt_hex: MOCK_RECEIPT_HEX,
+        },
+        callRpcFn: async () =>
+          ({
+            merkle_valid: true,
+            canonical: true,
+            confirmed: true,
+            error: null,
+            authenticated_summary: {
+              txid: "ff".repeat(32),
+              claimed_height: 100,
+              tx_index: 0,
+              tx_count: 1,
+            },
+          }) as never,
+      }),
+    ).rejects.toThrow(/txid mismatch/i);
+
+    // Fallback receipt path uses upstream claimed_height, tx_index, and tx_count
+    const fallbackUpstream = await constructAndVerifyReceipt({
+      txid,
+      stepKind: "mint_nfts",
+      metadataHashes: [HASH_NFT_1],
+      authorizedIntentBytes: new Uint8Array(),
+      prover: { buildReceipt, headerFromRpc },
+      prefetchedTx: {
+        tx_hash: txid,
+        height: 100,
+        block_hash: blockHash,
+        tx_position: 0,
+        receipt_hex: MOCK_RECEIPT_HEX,
+      },
+      callRpcFn: async () =>
+        ({
+          merkle_valid: true,
+          canonical: true,
+          confirmed: true,
+          error: null,
+          authenticated_summary: {
+            txid,
+            claimed_height: 105,
+            confirmed_unix: 1_700_000_000,
+            tx_index: 2,
+            tx_count: 4,
+            fee_micronoid: 100_000,
+            inputs: [],
+            outputs: [],
+          },
+        }) as never,
+    });
+    expect(fallbackUpstream.checkedHeight).toBe(105);
+    expect(fallbackUpstream.txIndex).toBe(2);
+    expect(fallbackUpstream.txCount).toBe(4);
+
+    // Fallback receipt path ignores legacy authenticated_summary fields (height, tx_position, tx_hash, block_hash)
+    const fallbackLegacy = await constructAndVerifyReceipt({
+      txid,
+      stepKind: "mint_nfts",
+      metadataHashes: [HASH_NFT_1],
+      authorizedIntentBytes: new Uint8Array(),
+      prover: { buildReceipt, headerFromRpc },
+      prefetchedTx: {
+        tx_hash: txid,
+        height: 100,
+        block_hash: blockHash,
+        tx_position: 0,
+        receipt_hex: MOCK_RECEIPT_HEX,
+      },
+      callRpcFn: async () =>
+        ({
+          merkle_valid: true,
+          canonical: true,
+          confirmed: true,
+          error: null,
+          authenticated_summary: {
+            tx_hash: "ff".repeat(32),
+            height: 999,
+            block_hash: "ee".repeat(32),
+            tx_position: 7,
+          },
+        }) as never,
+    });
+    expect(fallbackLegacy.checkedHeight).toBe(100);
+    expect(fallbackLegacy.txIndex).toBe(0);
+    expect(fallbackLegacy.txCount).toBe(1);
+
+    // Main receipt path reads claimed_height and ignores legacy height/tx_hash
+    const mainUpstream = await constructAndVerifyReceipt({
+      txid,
+      stepKind: "create_collection",
+      metadataHashes: [HASH_COL],
+      authorizedIntentBytes: new Uint8Array([1, 2, 3]),
+      prover: { buildReceipt, headerFromRpc },
+      callRpcFn: async (method, params) => {
+        if (method === "paranoid_getTx") {
+          return { tx_hash: txid, height: 100, block_hash: blockHash, tx_position: 0 } as never;
+        }
+        if (method === "paranoid_getHeaderByHash") {
+          return (params![0] === blockHash ? rawBlockHeaderHex : rawParentHeaderHex) as never;
+        }
+        if (method === "paranoid_getBlockDetails") {
+          return { header: { hash: blockHash }, retained: { transactions: [{ txid, position: 0 }] } } as never;
+        }
+        return {
+          merkle_valid: true,
+          canonical: true,
+          confirmed: true,
+          error: null,
+          authenticated_summary: {
+            txid,
+            claimed_height: 108,
+            tx_index: 0,
+            tx_count: 1,
+          },
+        } as never;
+      },
+    });
+    expect(mainUpstream.checkedHeight).toBe(108);
+
+    const mainLegacy = await constructAndVerifyReceipt({
+      txid,
+      stepKind: "create_collection",
+      metadataHashes: [HASH_COL],
+      authorizedIntentBytes: new Uint8Array([1, 2, 3]),
+      prover: { buildReceipt, headerFromRpc },
+      callRpcFn: async (method, params) => {
+        if (method === "paranoid_getTx") {
+          return { tx_hash: txid, height: 100, block_hash: blockHash, tx_position: 0 } as never;
+        }
+        if (method === "paranoid_getHeaderByHash") {
+          return (params![0] === blockHash ? rawBlockHeaderHex : rawParentHeaderHex) as never;
+        }
+        if (method === "paranoid_getBlockDetails") {
+          return { header: { hash: blockHash }, retained: { transactions: [{ txid, position: 0 }] } } as never;
+        }
+        return {
+          merkle_valid: true,
+          canonical: true,
+          confirmed: true,
+          error: null,
+          authenticated_summary: {
+            tx_hash: "ff".repeat(32),
+            height: 999,
+            block_hash: "ee".repeat(32),
+            tx_position: 7,
+          },
+        } as never;
+      },
+    });
+    expect(mainLegacy.checkedHeight).toBe(100);
+    expect(mainLegacy.txIndex).toBe(0);
+    expect(mainLegacy.txCount).toBe(1);
   });
 });
 

@@ -547,7 +547,8 @@ export async function verifyConfirmedReceipt(
   const merkleValid = res.merkle_valid === true;
   const canonical = res.canonical === true;
   const confirmed = res.confirmed === true;
-  if (!merkleValid || !canonical || !confirmed) {
+  const hasError = res.error !== null && res.error !== undefined;
+  if (!merkleValid || !canonical || !confirmed || hasError) {
     const detail =
       typeof res.error === "string" && res.error.trim()
         ? res.error.trim().slice(0, 200)

@@ -87,25 +87,61 @@ export interface MediaPublishResponse {
 
 export interface ReceiptInputInfo {
   slot_index: number;
-  creation_id: string;
-  amount_micronoid: string;
+  owner: string;
 }
 
 export interface ReceiptOutputInfo {
-  address: string;
-  amount_micronoid: string;
   slot_index: number;
+  owner: string;
+  amount_micronoid: number | string;
+}
+
+export interface ReceiptNftInfo {
+  collection_id: string;
+  serial: number;
+  owner: string;
+  metadata_hash: string;
+  unlock_height: number;
+  listed: boolean;
+  ask_micronoid: number | string | null;
+  expiry_height: number | null;
+}
+
+export interface ReceiptNoidInfo {
+  owner: string;
+  amount_micronoid: number | string;
+}
+
+export interface ReceiptCreatedInfo {
+  kind: string;
+  id: string;
+  metadata_hash: string;
+  supply_or_maximum: number | string;
+}
+
+export interface ReceiptNativeInfo {
+  operation: string;
+  authority: string;
+  token_inputs: unknown[];
+  token_outputs: unknown[];
+  nft_inputs: ReceiptNftInfo[];
+  nft_outputs: ReceiptNftInfo[];
+  noid_inputs: ReceiptNoidInfo[];
+  noid_outputs: ReceiptNoidInfo[];
+  reserves: unknown[];
+  created: ReceiptCreatedInfo[];
 }
 
 export interface ReceiptSummaryInfo {
-  tx_hash: string;
-  height: number;
-  block_hash: string;
-  tx_position: number;
-  fee_micronoid: string;
-  inputs?: ReceiptInputInfo[];
-  outputs?: ReceiptOutputInfo[];
-  [key: string]: unknown;
+  txid: string;
+  claimed_height: number;
+  confirmed_unix: number | null;
+  tx_index: number;
+  tx_count: number;
+  fee_micronoid: number | string;
+  inputs: ReceiptInputInfo[];
+  outputs: ReceiptOutputInfo[];
+  native?: ReceiptNativeInfo | null;
 }
 
 export interface ReceiptVerifyResult {
@@ -113,7 +149,7 @@ export interface ReceiptVerifyResult {
   canonical: boolean;
   confirmed: boolean;
   error: string | null;
-  authenticated_summary?: ReceiptSummaryInfo;
+  authenticated_summary?: ReceiptSummaryInfo | null;
 }
 
 export interface TxInfo {

@@ -51,6 +51,8 @@ import {
   validatePngImportBytes,
   validateSafeText,
   type MediaManifest,
+  type ReceiptSummaryInfo,
+  type ReceiptVerifyResult,
 } from "./index.js";
 
 function makeMinimalPng(width: number, height: number): Uint8Array {
@@ -478,5 +480,37 @@ describe("path normalization, address, hex digest, blocked methods, and classify
 
     expect(classifyRpcError(502, { message: "Bad gateway" }).kind).toBe("http_error");
     expect(classifyRpcError(200, { unexpected: true }).kind).toBe("invalid_response");
+  });
+
+  it("types ReceiptSummaryInfo strictly to upstream parano1d fields", () => {
+    const summary: ReceiptSummaryInfo = {
+      txid: VALID_HASH,
+      claimed_height: 100,
+      confirmed_unix: 1_700_000_000,
+      tx_index: 0,
+      tx_count: 1,
+      fee_micronoid: 100_000,
+      inputs: [{ slot_index: 0, owner: "o1qqqqqqqqqqqq" }],
+      outputs: [{ slot_index: 1, owner: "o1qqqqqqqqqqqq", amount_micronoid: 500_000 }],
+    };
+    const result: ReceiptVerifyResult = {
+      merkle_valid: true,
+      canonical: true,
+      confirmed: true,
+      error: null,
+      authenticated_summary: summary,
+    };
+
+    // @ts-expect-error legacy tx_hash is not on ReceiptSummaryInfo
+    void result.authenticated_summary?.tx_hash;
+    // @ts-expect-error legacy height is not on ReceiptSummaryInfo
+    void result.authenticated_summary?.height;
+    // @ts-expect-error legacy block_hash is not on ReceiptSummaryInfo
+    void result.authenticated_summary?.block_hash;
+    // @ts-expect-error legacy tx_position is not on ReceiptSummaryInfo
+    void result.authenticated_summary?.tx_position;
+
+    expect(result.authenticated_summary?.claimed_height).toBe(100);
+    expect(result.authenticated_summary?.txid).toBe(VALID_HASH);
   });
 });

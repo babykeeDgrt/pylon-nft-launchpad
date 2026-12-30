@@ -342,6 +342,16 @@ function assertReceiptVerified(verify: ReceiptVerifyResult, txid: string): void 
       `Receipt verification failed for ${txid} (merkle_valid=${Boolean(verify?.merkle_valid)}, canonical=${Boolean(verify?.canonical)}, confirmed=${Boolean(verify?.confirmed)})${detail}`,
     );
   }
+  const summaryTxid = verify.authenticated_summary?.txid;
+  if (
+    typeof summaryTxid === "string" &&
+    summaryTxid.trim().length > 0 &&
+    summaryTxid.trim().toLowerCase() !== txid.trim().toLowerCase()
+  ) {
+    throw new Error(
+      `Receipt verification txid mismatch for ${txid}: summary returned ${summaryTxid}`,
+    );
+  }
 }
 
 async function resolveHeaderBytes(
@@ -398,13 +408,14 @@ export async function constructAndVerifyReceipt(params: {
     const cleanHex = txInfo.receipt_hex!.trim().replace(/^0x/i, "").toLowerCase();
     const verify = await verifyReceiptRpc(callRpcFn, cleanHex);
     assertReceiptVerified(verify, txid);
+    const summary = verify.authenticated_summary;
     return {
       txid,
       stepKind,
       receiptHex: cleanHex,
-      checkedHeight: verify.authenticated_summary?.height ?? height,
-      txIndex: verify.authenticated_summary?.tx_position ?? txInfo.tx_position ?? 0,
-      txCount: 1,
+      checkedHeight: summary?.claimed_height ?? height,
+      txIndex: summary?.tx_index ?? txInfo.tx_position ?? 0,
+      txCount: summary?.tx_count ?? 1,
       verified: true,
       metadataHashes: [...metadataHashes],
     };
@@ -600,7 +611,7 @@ export async function constructAndVerifyReceipt(params: {
     txid,
     stepKind,
     receiptHex,
-    checkedHeight: verify.authenticated_summary?.height ?? height,
+    checkedHeight: verify.authenticated_summary?.claimed_height ?? height,
     txIndex,
     txCount: txHashes.length,
     verified: true,

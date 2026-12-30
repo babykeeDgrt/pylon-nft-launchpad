@@ -174,7 +174,7 @@ export async function startE2eMediaStub(options: {
 
       // Verify receipt authorization via RPC stub callback + metadata_hash coverage.
       const verify = options.verifyReceipt(payload.receipt_hex);
-      if (!verify.merkle_valid || !verify.canonical || !verify.confirmed) {
+      if (!verify.merkle_valid || !verify.canonical || !verify.confirmed || verify.error != null) {
         attempts.push({
           metadataHash: payload.metadata_hash,
           imageHash: computedImageHash,
@@ -186,6 +186,29 @@ export async function startE2eMediaStub(options: {
           receiptVerified: false,
         });
         sendJson(res, 400, { error: verify.error || "Receipt failed verification" });
+        return;
+      }
+
+      const summary = verify.authenticated_summary;
+      if (
+        !summary ||
+        !isLowerHex64(summary.txid) ||
+        !Number.isSafeInteger(summary.claimed_height) ||
+        summary.claimed_height < 0 ||
+        !Number.isSafeInteger(summary.tx_index) ||
+        summary.tx_index < 0
+      ) {
+        attempts.push({
+          metadataHash: payload.metadata_hash,
+          imageHash: computedImageHash,
+          kind: manifest.kind,
+          status: 400,
+          deduplicated: false,
+          simulatedTransient503: false,
+          contentLength: bodyResult.contentLength,
+          receiptVerified: false,
+        });
+        sendJson(res, 400, { error: "Verified receipt missing valid authenticated_summary" });
         return;
       }
 
@@ -224,7 +247,7 @@ export async function startE2eMediaStub(options: {
         return;
       }
 
-      const checkedHeight = verify.authenticated_summary?.height ?? 0;
+      const checkedHeight = summary.claimed_height;
       const existing = metadataStore.get(payload.metadata_hash);
       if (existing) {
         const sameManifest = Buffer.compare(existing.manifestBytes, manifestBytes) === 0;

@@ -16,6 +16,7 @@ import {
   decodeNoidas21Collection,
   decodeNoidas21ListingDefinition,
   decodeNoidas21ListingState,
+  verifyConfirmedReceipt,
 } from "./drops-sync.js";
 import { SupabaseClient } from "./supabase.js";
 
@@ -1666,5 +1667,109 @@ describe("Drops API", () => {
     expect(callCount).toBe(2);
     expect(editions.length).toBe(1001);
     expect(editions[1000]!.serial).toBe(1001);
+  });
+
+  it("verifyConfirmedReceipt enforces merkle_valid && canonical && confirmed && error == null and ignores legacy summary fields", async () => {
+    const config = makeConfig();
+    const makeVerifyFetch = (result: Record<string, unknown>) =>
+      vi.fn<typeof fetch>(async () =>
+        new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+
+    // Rejects non-null error even when merkle_valid, canonical, and confirmed are all true
+    const withError = await verifyConfirmedReceipt(
+      config,
+      makeVerifyFetch({
+        merkle_valid: true,
+        canonical: true,
+        confirmed: true,
+        error: "receipt proof mismatch",
+        authenticated_summary: {
+          txid: TXID_CREATE,
+          claimed_height: 123,
+          confirmed_unix: 1_700_000_000,
+          tx_index: 0,
+          tx_count: 1,
+          fee_micronoid: 100_000,
+          inputs: [],
+          outputs: [],
+          native: null,
+        },
+      }),
+      RECEIPT_HEX,
+    );
+    expect(withError).toEqual({ ok: false, error: "receipt proof mismatch" });
+
+    // Rejects legacy-only tx_hash when upstream txid is missing
+    const legacyTxHashOnly = await verifyConfirmedReceipt(
+      config,
+      makeVerifyFetch({
+        merkle_valid: true,
+        canonical: true,
+        confirmed: true,
+        error: null,
+        authenticated_summary: {
+          tx_hash: TXID_CREATE,
+          height: 456,
+          tx_position: 2,
+          block_hash: BLOCK_HASH,
+        },
+      }),
+      RECEIPT_HEX,
+    );
+    expect(legacyTxHashOnly.ok).toBe(false);
+
+    // Ignores legacy height when claimed_height is missing (does not fall back to summary.height)
+    const legacyHeightOnly = await verifyConfirmedReceipt(
+      config,
+      makeVerifyFetch({
+        merkle_valid: true,
+        canonical: true,
+        confirmed: true,
+        error: null,
+        authenticated_summary: {
+          txid: TXID_CREATE,
+          height: 456,
+          tx_position: 2,
+          block_hash: BLOCK_HASH,
+          confirmed_unix: 1_700_000_000,
+          tx_index: 0,
+          tx_count: 1,
+          fee_micronoid: 100_000,
+          inputs: [],
+          outputs: [],
+          native: null,
+        },
+      }),
+      RECEIPT_HEX,
+    );
+    expect(legacyHeightOnly).toEqual({ ok: true, txid: TXID_CREATE, height: null, native: null });
+
+    // Accepts valid upstream ReceiptSummaryInfo fields
+    const valid = await verifyConfirmedReceipt(
+      config,
+      makeVerifyFetch({
+        merkle_valid: true,
+        canonical: true,
+        confirmed: true,
+        error: null,
+        authenticated_summary: {
+          txid: TXID_CREATE,
+          claimed_height: 789,
+          confirmed_unix: 1_700_000_000,
+          tx_index: 1,
+          tx_count: 4,
+          fee_micronoid: 100_000,
+          inputs: [],
+          outputs: [],
+          native: null,
+        },
+      }),
+      RECEIPT_HEX,
+    );
+    expect(valid).toEqual({ ok: true, txid: TXID_CREATE, height: 789, native: null });
   });
 });
