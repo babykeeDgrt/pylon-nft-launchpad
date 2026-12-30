@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import http, { type IncomingMessage, type ServerResponse } from "node:http";
@@ -15,9 +16,85 @@ const MAX_RPC_BODY_BYTES = 2_237_632;
 const STUB_STATE_ROOT = "b".repeat(64);
 const STUB_DIFFICULTY_TARGET = `0000${"f".repeat(60)}`;
 const NOIDNT21_PREFIX = "4e4f49444e543231";
+const NOIDAS21_MAGIC = Buffer.from("NOIDAS21", "ascii");
+const NOIDAS21_VERSION = 1;
+const KIND_NFT_COLLECTION = 4;
+const KIND_NFT_LISTING_DEFINITION = 64;
+const KIND_NFT_LISTING = 65;
+const NFT_FEE_CREDIT_MICRONOID = 100_000n;
 const HEX64_RE = /^[0-9a-f]{64}$/;
 const OWNER_RE = /^o1[a-z0-9]{6,126}$/;
 const DECIMAL_RE = /^(?:0|[1-9][0-9]*)$/;
+
+function addressToDigestBytes(addr: string): Buffer {
+  return createHash("sha256").update(addr, "utf8").digest();
+}
+
+function makeNoidas21Header(kind: number): Buffer {
+  const hdr = Buffer.alloc(12);
+  NOIDAS21_MAGIC.copy(hdr, 0);
+  hdr.writeUInt16LE(NOIDAS21_VERSION, 8);
+  hdr.writeUInt16LE(kind, 10);
+  return hdr;
+}
+
+function encodeNoidas21CollectionHex(record: StubCollectionRecord): string {
+  const buf = Buffer.alloc(140);
+  makeNoidas21Header(KIND_NFT_COLLECTION).copy(buf, 0);
+  Buffer.from(record.collection_id, "hex").copy(buf, 12);
+  addressToDigestBytes(record.creator).copy(buf, 44);
+  buf.writeBigUInt64LE(BigInt(record.maximum_items), 76);
+  buf.writeBigUInt64LE(BigInt(record.issued_items), 84);
+  Buffer.from(record.metadata_hash, "hex").copy(buf, 92);
+  return buf.toString("hex");
+}
+
+function encodeNoidas21ListingDefinitionHex(record: StubListingRecord): string {
+  const buf = Buffer.alloc(140);
+  makeNoidas21Header(KIND_NFT_LISTING_DEFINITION).copy(buf, 0);
+  Buffer.from(record.collection_id, "hex").copy(buf, 12);
+  addressToDigestBytes(record.seller).copy(buf, 44);
+  Buffer.from(record.metadata_hash, "hex").copy(buf, 76);
+  buf.writeBigUInt64LE(BigInt(record.serial), 108);
+  buf.writeBigUInt64LE(1n, 116); // source_creation_id
+  buf.writeBigUInt64LE(BigInt(record.ask_micronoid), 124);
+  buf.writeBigUInt64LE(BigInt(record.expiry_height), 132);
+  return buf.toString("hex");
+}
+
+function encodeNoidas21ListingStateHex(record: StubListingRecord, registeredHeight: number): string {
+  const listingId = createHash("sha256")
+    .update(`listing:${record.collection_id}:${record.serial}`, "utf8")
+    .digest();
+  const buf = Buffer.alloc(140);
+  makeNoidas21Header(KIND_NFT_LISTING).copy(buf, 0);
+  listingId.copy(buf, 12);
+  Buffer.from(record.collection_id, "hex").copy(buf, 44);
+  buf.writeBigUInt64LE(BigInt(record.serial), 76);
+  buf.writeBigUInt64LE(1n, 84); // generation
+  // f[5..7] (92..124): queue_root (zeros)
+  buf.writeBigUInt64LE(BigInt(registeredHeight), 124);
+  buf.writeUInt16LE(0, 132); // request_count
+  buf.writeUInt8(0, 134); // phase: 0 = Idle
+  return buf.toString("hex");
+}
+
+function makeCollectionCatalogKeyHex(collectionId: string): string {
+  const prefix = Buffer.alloc(2);
+  prefix.writeUInt16BE(KIND_NFT_COLLECTION, 0);
+  return Buffer.concat([prefix, Buffer.from(collectionId, "hex")]).toString("hex");
+}
+
+function makeListingCatalogKeyHex(collectionId: string, serial: string): string {
+  const prefix = Buffer.from([0x80, 0x01]);
+  const serialBuf = Buffer.alloc(8);
+  serialBuf.writeBigUInt64BE(BigInt(serial), 0);
+  return Buffer.concat([prefix, Buffer.from(collectionId, "hex"), serialBuf]).toString("hex");
+}
+
+function makeRootHex(label: string): string {
+  return createHash("sha256").update(label, "utf8").digest("hex");
+}
 
 interface ProverFixture {
   expected_address: string;
@@ -61,6 +138,42 @@ export interface RecordedSubmittedIntent {
   blockHash: string;
 }
 
+export interface StubReceiptNftInfo {
+  collection_id: string;
+  serial: number;
+  owner: string;
+  metadata_hash: string;
+  unlock_height: number;
+  listed: boolean;
+  ask_micronoid: number | null;
+  expiry_height: number | null;
+}
+
+export interface StubReceiptNoidInfo {
+  owner: string;
+  amount_micronoid: string;
+}
+
+export interface StubReceiptCreatedInfo {
+  kind: string;
+  id: string;
+  metadata_hash: string;
+  supply_or_maximum: string;
+}
+
+export interface StubReceiptNativeInfo {
+  operation: string;
+  authority: string;
+  token_inputs: unknown[];
+  token_outputs: unknown[];
+  nft_inputs: StubReceiptNftInfo[];
+  nft_outputs: StubReceiptNftInfo[];
+  noid_inputs: StubReceiptNoidInfo[];
+  noid_outputs: StubReceiptNoidInfo[];
+  reserves: unknown[];
+  created: StubReceiptCreatedInfo[];
+}
+
 export interface StubReceiptVerifyResponse {
   merkle_valid: boolean;
   canonical: boolean;
@@ -68,17 +181,14 @@ export interface StubReceiptVerifyResponse {
   error: string | null;
   authenticated_summary?: {
     txid: string;
-    tx_hash: string;
     claimed_height: number;
-    height: number;
-    block_hash: string;
     confirmed_unix: number;
     tx_index: number;
-    tx_position: number;
     tx_count: number;
-    fee_micronoid: string;
-    inputs: unknown[];
-    outputs: unknown[];
+    fee_micronoid: number;
+    inputs: Array<{ slot_index: number; owner: string }>;
+    outputs: Array<{ slot_index: number; amount_micronoid: number; owner: string }>;
+    native?: StubReceiptNativeInfo;
   };
 }
 
@@ -247,11 +357,18 @@ function validatePrepareRequest(raw: unknown): ValidatedPrepareInfo {
       if (typeof req.serial !== "string" || !DECIMAL_RE.test(req.serial)) {
         throw { code: -32602, message: "Invalid serial" };
       }
+      if (
+        typeof req.maximum_ask_micronoid !== "string" ||
+        !DECIMAL_RE.test(req.maximum_ask_micronoid)
+      ) {
+        throw { code: -32602, message: "Invalid maximum_ask_micronoid" };
+      }
       return {
         action,
         collectionId: req.collection_id,
         metadataHashes: [],
         serial: req.serial,
+        askMicronoid: req.maximum_ask_micronoid,
       };
     }
     case "cancel_listing": {
@@ -317,6 +434,8 @@ export async function startE2eRpcStub(options: {
     collectionId: string | null;
     action: string | null;
     metadataHashes: string[];
+    authority: string | null;
+    nativeSummary?: StubReceiptNativeInfo;
   }
   const txMap = new Map<string, ConfirmedStubTx>();
   const confirmedTxs: ConfirmedStubTx[] = [];
@@ -332,6 +451,7 @@ export async function startE2eRpcStub(options: {
   let lastPreparedSerial: string | null = null;
   let lastPreparedAskMicronoid: string | null = null;
   let lastPreparedExpiryHeight: number | null = null;
+  let prepareNonce = 0;
   let injectedTipChangedOnMint = Boolean(options.skipTipChangedInjection);
   let tipChangedInjections = 0;
 
@@ -386,6 +506,11 @@ export async function startE2eRpcStub(options: {
       });
       if (result.valid && result.txid) {
         verifiedReceiptToMeta.set(clean, [...tx.metadataHashes]);
+        const feeNum = Number(result.fee_micronoid ?? tx.feeMicronoid);
+        const owner = tx.authority ?? tx.nativeSummary?.authority ?? fixture.expected_address;
+        const outputAmount = tx.nativeSummary?.noid_outputs?.[0]?.amount_micronoid;
+        const outputAmountNum = outputAmount ? Number(outputAmount) : 0;
+        const outputOwner = tx.nativeSummary?.noid_outputs?.[0]?.owner ?? owner;
         return {
           merkle_valid: true,
           canonical: true,
@@ -393,17 +518,17 @@ export async function startE2eRpcStub(options: {
           error: null,
           authenticated_summary: {
             txid: result.txid,
-            tx_hash: result.txid,
             claimed_height: result.height ?? block.height,
-            height: result.height ?? block.height,
-            block_hash: block.hash,
             confirmed_unix: result.confirmed_unix ?? block.timestamp,
             tx_index: result.tx_index ?? tx.txIndex,
-            tx_position: result.tx_index ?? tx.txIndex,
             tx_count: result.tx_count ?? block.txHashes.length,
-            fee_micronoid: result.fee_micronoid ?? tx.feeMicronoid,
-            inputs: [],
-            outputs: [],
+            fee_micronoid: Number.isSafeInteger(feeNum) && feeNum >= 0 ? feeNum : 0,
+            inputs: [{ slot_index: 0, owner }],
+            outputs:
+              outputAmountNum > 0 && Number.isSafeInteger(outputAmountNum)
+                ? [{ slot_index: 1, amount_micronoid: outputAmountNum, owner: outputOwner }]
+                : [],
+            ...(tx.nativeSummary ? { native: structuredClone(tx.nativeSummary) } : {}),
           },
         };
       }
@@ -552,10 +677,38 @@ export async function startE2eRpcStub(options: {
           lastPreparedAskMicronoid = validated.askMicronoid ?? null;
           lastPreparedExpiryHeight = validated.expiryHeight ?? null;
 
+          prepareNonce += 1;
+          const bumpedPlan = structuredClone(realNativePlan) as unknown as Record<string, unknown> & {
+            parent_header_hex: string;
+            owner: string;
+            chain_id: string;
+            epoch_anchor: string;
+            unsigned_intent_hex: string;
+            intent_id: string;
+            plan_id: string;
+            review: { request: unknown; [key: string]: unknown };
+          };
+          const bumped = runChainHelper<{
+            unsigned_intent_hex: string;
+            intent_id: string;
+            plan_id: string;
+          }>("bump-plan", {
+            parent_header_hex: bumpedPlan.parent_header_hex,
+            owner: bumpedPlan.owner,
+            chain_id: bumpedPlan.chain_id,
+            epoch_anchor: bumpedPlan.epoch_anchor,
+            request_json: JSON.stringify(bumpedPlan.review.request),
+            unsigned_intent_hex: bumpedPlan.unsigned_intent_hex,
+            nonce: prepareNonce,
+          });
+          bumpedPlan.unsigned_intent_hex = bumped.unsigned_intent_hex;
+          bumpedPlan.intent_id = bumped.intent_id;
+          bumpedPlan.plan_id = bumped.plan_id;
+
           sendJson(res, 200, {
             jsonrpc: "2.0",
             id,
-            result: structuredClone(realNativePlan),
+            result: bumpedPlan,
           });
           return;
         }
@@ -606,48 +759,62 @@ export async function startE2eRpcStub(options: {
           blocksByHeight.set(newBlock.height, newBlock);
           tipBlock = newBlock;
 
-          const confirmedRecord: ConfirmedStubTx = {
-            txid: txInfo.logical_txid,
-            height: newBlock.height,
-            blockHash: newBlock.hash,
-            txIndex: 0,
-            feeMicronoid: txInfo.fee_micronoid,
-            action: lastPreparedAction,
-            collectionId: lastPreparedCollectionId,
-            metadataHashes: [...lastPreparedMetadataHashes],
-          };
-          txMap.set(txInfo.logical_txid, confirmedRecord);
-          confirmedTxs.push(confirmedRecord);
-          submittedIntents.push({
-            txid: txInfo.logical_txid,
-            byteLength: decoded.byteLength,
-            action: lastPreparedAction,
-            collectionId: lastPreparedCollectionId,
-            metadataHashes: [...lastPreparedMetadataHashes],
-            height: newBlock.height,
-            blockHash: newBlock.hash,
+          // Update stateful catalog/listings/holdings AND construct exact upstream
+          // authenticated_summary.native before mutating listing/holding maps.
+          let nativeSummary: StubReceiptNativeInfo | undefined;
+          const emptyNative = (operation: string, authority: string): StubReceiptNativeInfo => ({
+            operation,
+            authority,
+            token_inputs: [],
+            token_outputs: [],
+            nft_inputs: [],
+            nft_outputs: [],
+            noid_inputs: [],
+            noid_outputs: [],
+            reserves: [],
+            created: [],
           });
 
-          // Update stateful catalog/listings/holdings so Drops sync reflects confirmed intents.
           if (lastPreparedAction === "create_collection" && lastPreparedCollectionId && lastPreparedOwner) {
+            const maxItems = lastPreparedMaxItems ?? "0";
+            const metaHash = lastPreparedMetadataHashes[0] ?? "0".repeat(64);
             collections.set(lastPreparedCollectionId, {
               type: "collection",
               collection_id: lastPreparedCollectionId,
               creator: lastPreparedOwner,
-              maximum_items: lastPreparedMaxItems ?? "0",
+              maximum_items: maxItems,
               issued_items: "0",
-              metadata_hash: lastPreparedMetadataHashes[0] ?? "0".repeat(64),
+              metadata_hash: metaHash,
+            });
+            nativeSummary = emptyNative("create_collection", lastPreparedOwner);
+            nativeSummary.created.push({
+              kind: "collection",
+              id: lastPreparedCollectionId,
+              metadata_hash: metaHash,
+              supply_or_maximum: maxItems,
             });
           } else if (lastPreparedAction === "mint_nfts" && lastPreparedCollectionId && lastPreparedOwner) {
             const col = collections.get(lastPreparedCollectionId);
             const startSerial = col ? Number(col.issued_items) + 1 : 1;
+            nativeSummary = emptyNative("mint_nft", lastPreparedOwner);
             lastPreparedMetadataHashes.forEach((metaHash, idx) => {
+              const serialNum = startSerial + idx;
               addHolding({
                 type: "nft",
                 collection_id: lastPreparedCollectionId!,
-                serial: String(startSerial + idx),
+                serial: String(serialNum),
                 owner: lastPreparedOwner!,
                 metadata_hash: metaHash,
+              });
+              nativeSummary!.nft_outputs.push({
+                collection_id: lastPreparedCollectionId!,
+                serial: serialNum,
+                owner: lastPreparedOwner!,
+                metadata_hash: metaHash,
+                unlock_height: 0,
+                listed: false,
+                ask_micronoid: null,
+                expiry_height: null,
               });
             });
             if (col) {
@@ -662,6 +829,9 @@ export async function startE2eRpcStub(options: {
             lastPreparedExpiryHeight
           ) {
             const held = removeHolding(lastPreparedOwner, lastPreparedCollectionId, lastPreparedSerial);
+            const metaHash = held?.metadata_hash ?? "0".repeat(64);
+            const serialNum = Number(lastPreparedSerial);
+            const askNum = Number(lastPreparedAskMicronoid);
             listings.set(listingKey(lastPreparedCollectionId, lastPreparedSerial), {
               type: "listing",
               collection_id: lastPreparedCollectionId,
@@ -669,7 +839,28 @@ export async function startE2eRpcStub(options: {
               seller: lastPreparedOwner,
               ask_micronoid: lastPreparedAskMicronoid,
               expiry_height: lastPreparedExpiryHeight,
-              metadata_hash: held?.metadata_hash ?? "0".repeat(64),
+              metadata_hash: metaHash,
+            });
+            nativeSummary = emptyNative("list_nft", lastPreparedOwner);
+            nativeSummary.nft_inputs.push({
+              collection_id: lastPreparedCollectionId,
+              serial: serialNum,
+              owner: lastPreparedOwner,
+              metadata_hash: metaHash,
+              unlock_height: 0,
+              listed: false,
+              ask_micronoid: null,
+              expiry_height: null,
+            });
+            nativeSummary.nft_outputs.push({
+              collection_id: lastPreparedCollectionId,
+              serial: serialNum,
+              owner: lastPreparedOwner,
+              metadata_hash: metaHash,
+              unlock_height: 0,
+              listed: true,
+              ask_micronoid: askNum,
+              expiry_height: lastPreparedExpiryHeight,
             });
           } else if (
             lastPreparedAction === "buy_nft" &&
@@ -687,6 +878,34 @@ export async function startE2eRpcStub(options: {
                 serial: lastPreparedSerial,
                 owner: lastPreparedOwner,
                 metadata_hash: listing.metadata_hash,
+              });
+              const serialNum = Number(lastPreparedSerial);
+              const askBig = BigInt(listing.ask_micronoid);
+              const askNum = Number(askBig);
+              nativeSummary = emptyNative("buy_nft", lastPreparedOwner);
+              nativeSummary.nft_inputs.push({
+                collection_id: lastPreparedCollectionId,
+                serial: serialNum,
+                owner: listing.seller,
+                metadata_hash: listing.metadata_hash,
+                unlock_height: 0,
+                listed: true,
+                ask_micronoid: askNum,
+                expiry_height: listing.expiry_height,
+              });
+              nativeSummary.nft_outputs.push({
+                collection_id: lastPreparedCollectionId,
+                serial: serialNum,
+                owner: lastPreparedOwner,
+                metadata_hash: listing.metadata_hash,
+                unlock_height: 0,
+                listed: false,
+                ask_micronoid: null,
+                expiry_height: null,
+              });
+              nativeSummary.noid_outputs.push({
+                owner: listing.seller,
+                amount_micronoid: (askBig + NFT_FEE_CREDIT_MICRONOID).toString(),
               });
             }
           } else if (
@@ -706,8 +925,55 @@ export async function startE2eRpcStub(options: {
                 owner: listing.seller,
                 metadata_hash: listing.metadata_hash,
               });
+              const serialNum = Number(lastPreparedSerial);
+              const askNum = Number(listing.ask_micronoid);
+              nativeSummary = emptyNative("cancel_listing", lastPreparedOwner);
+              nativeSummary.nft_inputs.push({
+                collection_id: lastPreparedCollectionId,
+                serial: serialNum,
+                owner: listing.seller,
+                metadata_hash: listing.metadata_hash,
+                unlock_height: 0,
+                listed: true,
+                ask_micronoid: askNum,
+                expiry_height: listing.expiry_height,
+              });
+              nativeSummary.nft_outputs.push({
+                collection_id: lastPreparedCollectionId,
+                serial: serialNum,
+                owner: listing.seller,
+                metadata_hash: listing.metadata_hash,
+                unlock_height: 0,
+                listed: false,
+                ask_micronoid: null,
+                expiry_height: null,
+              });
             }
           }
+
+          const confirmedRecord: ConfirmedStubTx = {
+            txid: txInfo.logical_txid,
+            height: newBlock.height,
+            blockHash: newBlock.hash,
+            txIndex: 0,
+            feeMicronoid: txInfo.fee_micronoid,
+            action: lastPreparedAction,
+            collectionId: lastPreparedCollectionId,
+            metadataHashes: [...lastPreparedMetadataHashes],
+            authority: lastPreparedOwner,
+            ...(nativeSummary ? { nativeSummary } : {}),
+          };
+          txMap.set(txInfo.logical_txid, confirmedRecord);
+          confirmedTxs.push(confirmedRecord);
+          submittedIntents.push({
+            txid: txInfo.logical_txid,
+            byteLength: decoded.byteLength,
+            action: lastPreparedAction,
+            collectionId: lastPreparedCollectionId,
+            metadataHashes: [...lastPreparedMetadataHashes],
+            height: newBlock.height,
+            blockHash: newBlock.hash,
+          });
 
           sendJson(res, 200, { jsonrpc: "2.0", id, result: txInfo.logical_txid });
           return;
@@ -850,27 +1116,99 @@ export async function startE2eRpcStub(options: {
           if (kind !== "collections" && kind !== "nft_listings" && kind !== "markets") {
             throw { code: -32602, message: `Invalid catalog kind: ${String(kind)}` };
           }
-          const limit = Math.max(1, Math.min(64, Number(limitRaw ?? 64) || 64));
-          const offset =
-            typeof cursorRaw === "string" && /^\d+$/.test(cursorRaw)
-              ? Number.parseInt(cursorRaw, 10)
-              : 0;
-          const allItems =
+          const limitNum = Number(limitRaw);
+          if (!Number.isInteger(limitNum) || limitNum < 1 || limitNum > 64) {
+            throw { code: -32000, message: "native catalogue page limit must be 1..=64" };
+          }
+
+          let afterKey = "";
+          if (cursorRaw !== null && cursorRaw !== undefined) {
+            if (typeof cursorRaw !== "object" || Array.isArray(cursorRaw)) {
+              throw { code: -32602, message: "native catalogue cursor must be an object or null" };
+            }
+            const cur = cursorRaw as Record<string, unknown>;
+            if (
+              cur.kind !== kind ||
+              typeof cur.after_key !== "string" ||
+              typeof cur.block_hash !== "string" ||
+              typeof cur.height !== "number"
+            ) {
+              throw { code: -32000, message: "native catalogue cursor binding" };
+            }
+            afterKey = cur.after_key.toLowerCase();
+          }
+
+          const entries =
             kind === "collections"
               ? [...collections.values()]
+                  .map((col) => ({
+                    key: makeCollectionCatalogKeyHex(col.collection_id),
+                    item: {
+                      key: makeCollectionCatalogKeyHex(col.collection_id),
+                      primary: {
+                        root: makeRootHex(`col:${col.collection_id}`),
+                        kind: KIND_NFT_COLLECTION,
+                        opening_hex: encodeNoidas21CollectionHex(col),
+                        dependency_hex: null,
+                        slot_index: 0,
+                        creation_id: "1",
+                        amount_micronoid: "0",
+                        unlock_height: 0,
+                        reserved: false,
+                      },
+                      related: [],
+                    },
+                  }))
+                  .sort((a, b) => a.key.localeCompare(b.key))
               : kind === "nft_listings"
                 ? [...listings.values()]
+                    .map((lst) => {
+                      const keyHex = makeListingCatalogKeyHex(lst.collection_id, lst.serial);
+                      return {
+                        key: keyHex,
+                        item: {
+                          key: keyHex,
+                          primary: {
+                            root: makeRootHex(`lst:${lst.collection_id}:${lst.serial}`),
+                            kind: KIND_NFT_LISTING,
+                            opening_hex: encodeNoidas21ListingStateHex(lst, tipBlock.height),
+                            dependency_hex: encodeNoidas21ListingDefinitionHex(lst),
+                            slot_index: 0,
+                            creation_id: "1",
+                            amount_micronoid: "100000",
+                            unlock_height: 0,
+                            reserved: false,
+                          },
+                          related: [],
+                        },
+                      };
+                    })
+                    .sort((a, b) => a.key.localeCompare(b.key))
                 : [];
-          const page = allItems.slice(offset, offset + limit);
-          const next = offset + limit < allItems.length ? String(offset + limit) : null;
+
+          const filtered = afterKey ? entries.filter((e) => e.key > afterKey) : entries;
+          const page = filtered.slice(0, limitNum);
+          const hasMore = filtered.length > limitNum;
+          const next =
+            hasMore && page.length > 0
+              ? {
+                  kind,
+                  height: tipBlock.height,
+                  block_hash: tipBlock.hash,
+                  after_key: page[page.length - 1]!.key,
+                }
+              : null;
+
           sendJson(res, 200, {
             jsonrpc: "2.0",
             id,
             result: {
+              kind,
               height: tipBlock.height,
               block_hash: tipBlock.hash,
               state_root: STUB_STATE_ROOT,
-              items: page,
+              scanned: page.length,
+              items: page.map((e) => e.item),
               next,
             },
           });

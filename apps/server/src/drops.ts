@@ -5,6 +5,7 @@ import {
   LISTING_MAX_ASK_MICRONOID,
   MAX_DROP_ALLOWLIST_ENTRIES,
   MIN_LISTING_PRICE_MICRONOID,
+  NFT_FEE_CREDIT_MICRONOID,
   computeDropCostBreakdown,
   computeTraitSummaries,
   deriveDropPhase,
@@ -39,6 +40,7 @@ import {
 } from "./drops-store.js";
 import {
   fetchCurrentChainHeight,
+  fetchLiveListingOnChain,
   syncDropFromChain,
   verifyConfirmedReceipt,
 } from "./drops-sync.js";
@@ -562,10 +564,39 @@ export function registerDropsRoutes(app: Hono, options: RegisterDropsRoutesOptio
       sanitizedAllowlist = alCheck.entries;
     }
 
-    // Verify canonical confirmed on-chain receipt before persisting drop.
+    // Verify canonical confirmed create_collection receipt before persisting drop.
     const verified = await verifyConfirmedReceipt(config, fetchImpl, payload.proofReceiptHex);
     if (!verified.ok) {
       return c.json({ error: `Invalid proof receipt: ${verified.error}` }, 400);
+    }
+    const native = verified.native;
+    if (!native || native.operation !== "create_collection") {
+      return c.json(
+        { error: "Invalid proof receipt: expected a confirmed create_collection native receipt" },
+        400,
+      );
+    }
+    if (native.authority !== creatorAddress) {
+      return c.json(
+        { error: "Invalid proof receipt: receipt authority does not match creatorAddress" },
+        400,
+      );
+    }
+    const matchedCreated = native.created.find(
+      (item) =>
+        item.kind === "collection" &&
+        item.id === collectionId &&
+        item.metadata_hash === collectionMetadataHash &&
+        item.supply_or_maximum === String(payload.totalSupply),
+    );
+    if (!matchedCreated) {
+      return c.json(
+        {
+          error:
+            "Invalid proof receipt: collection creation summary does not match collectionId, metadataHash, and totalSupply",
+        },
+        400,
+      );
     }
 
     try {
@@ -1090,9 +1121,30 @@ export function registerDropsRoutes(app: Hono, options: RegisterDropsRoutesOptio
       return c.json({ error: "receiptHex is required" }, 400);
     }
 
-    // Note: parano1d_verifyReceipt authenticates txid/height/Merkle inclusion; on-chain
-    // outputs are opaque ZK commitments, so buyerAddress/serial cannot be decoded from
-    // the receipt summary alone.
+    let clientPriceMicronoid: string | null = null;
+    if (payload.priceMicronoid !== undefined && payload.priceMicronoid !== null && payload.priceMicronoid !== "") {
+      const parsedSold = parseCanonicalAskMicronoid(payload.priceMicronoid);
+      if (!parsedSold) {
+        return c.json(
+          {
+            error: `priceMicronoid must be between ${MIN_LISTING_PRICE_MICRONOID.toString()} and ${LISTING_MAX_ASK_MICRONOID.toString()} micronoid`,
+          },
+          400,
+        );
+      }
+      clientPriceMicronoid = parsedSold;
+    }
+
+    let reservationId: string | null = null;
+    if (payload.reservationId !== undefined && payload.reservationId !== null && payload.reservationId !== "") {
+      if (typeof payload.reservationId !== "string" || !payload.reservationId.trim() || payload.reservationId.trim().length > 64) {
+        return c.json({ error: "Invalid reservationId" }, 400);
+      }
+      reservationId = payload.reservationId.trim();
+    }
+
+    // Verify canonical confirmed buy_nft receipt and bind authenticated_summary.native
+    // directly to (collectionId, serial, buyerAddress, ask_micronoid, seller payment).
     const verified = await verifyConfirmedReceipt(config, fetchImpl, payload.receiptHex);
     if (!verified.ok) {
       return c.json({ error: `Invalid purchase receipt: ${verified.error}` }, 400);
@@ -1101,12 +1153,74 @@ export function registerDropsRoutes(app: Hono, options: RegisterDropsRoutesOptio
       return c.json({ error: "Verified receipt txid does not match submitted txid" }, 400);
     }
 
+    const native = verified.native;
+    if (!native || native.operation !== "buy_nft") {
+      return c.json({ error: "Verified receipt is not a buy_nft transaction" }, 400);
+    }
+    if (native.authority !== buyerAddress) {
+      return c.json({ error: "Verified receipt buyer authority does not match buyerAddress" }, 400);
+    }
+    if (native.nft_inputs.length !== 1 || native.nft_outputs.length !== 1) {
+      return c.json({ error: "Verified buy_nft receipt must have exactly one NFT input and output" }, 400);
+    }
+    const nftIn = native.nft_inputs[0]!;
+    const nftOut = native.nft_outputs[0]!;
+    if (
+      nftIn.collection_id !== collectionId ||
+      nftIn.serial !== payload.serial ||
+      nftIn.listed !== true ||
+      nftIn.ask_micronoid === null ||
+      nftIn.expiry_height === null
+    ) {
+      return c.json(
+        { error: "Verified receipt input listing does not match this collectionId and serial" },
+        400,
+      );
+    }
+    if (
+      nftOut.collection_id !== collectionId ||
+      nftOut.serial !== payload.serial ||
+      nftOut.listed !== false ||
+      nftOut.owner !== buyerAddress
+    ) {
+      return c.json(
+        { error: "Verified receipt output NFT does not transfer this serial to buyerAddress" },
+        400,
+      );
+    }
+    const onChainAsk = parseCanonicalAskMicronoid(nftIn.ask_micronoid);
+    if (!onChainAsk) {
+      return c.json({ error: "Verified receipt contains an invalid listing ask_micronoid" }, 400);
+    }
+    if (clientPriceMicronoid !== null && clientPriceMicronoid !== onChainAsk) {
+      return c.json(
+        { error: "Submitted priceMicronoid does not match verified on-chain listing ask" },
+        400,
+      );
+    }
+    const expectedSellerPayment = BigInt(onChainAsk) + NFT_FEE_CREDIT_MICRONOID;
+    const paidSeller = native.noid_outputs.some((out) => {
+      if (out.owner !== nftIn.owner) return false;
+      try {
+        return BigInt(out.amount_micronoid) === expectedSellerPayment;
+      } catch {
+        return false;
+      }
+    });
+    if (!paidSeller) {
+      return c.json(
+        { error: "Verified receipt does not include expected seller payment and fee credit" },
+        400,
+      );
+    }
+
     try {
       const row = await store.getDropRow(collectionId);
       if (!row) {
         return c.json({ error: "Drop not found" }, 404);
       }
-      const edition = await store.getEdition(collectionId, payload.serial);
+      const allEditions = await store.getEditions(collectionId);
+      const edition = allEditions.find((e) => e.serial === payload.serial);
       if (!edition) {
         return c.json({ error: "Edition not found" }, 404);
       }
@@ -1114,7 +1228,7 @@ export function registerDropsRoutes(app: Hono, options: RegisterDropsRoutesOptio
       const nowMs = Date.now();
       const nowIso = new Date(nowMs).toISOString();
 
-      // Idempotent replay only for the exact same confirmed txid AND buyerAddress.
+      // Idempotent replay only for the exact same confirmed txid, serial, AND buyerAddress.
       if (
         edition.status === "sold" &&
         edition.soldTxid === txid &&
@@ -1135,19 +1249,43 @@ export function registerDropsRoutes(app: Hono, options: RegisterDropsRoutesOptio
         return c.json({ error: "Edition has already been sold" }, 409);
       }
 
-      let soldPrice = edition.askMicronoid ?? row.mintPriceMicronoid;
-      if (payload.priceMicronoid !== undefined && payload.priceMicronoid !== null && payload.priceMicronoid !== "") {
-        const parsedSold = parseCanonicalAskMicronoid(payload.priceMicronoid);
-        if (!parsedSold) {
-          return c.json(
-            {
-              error: `priceMicronoid must be between ${MIN_LISTING_PRICE_MICRONOID.toString()} and ${LISTING_MAX_ASK_MICRONOID.toString()} micronoid`,
-            },
-            400,
-          );
-        }
-        soldPrice = parsedSold;
+      // Reject replay of any txid already recorded on another serial or listing action.
+      const replayedTx = allEditions.some(
+        (e) => e.soldTxid === txid || e.listedTxid === txid,
+      );
+      if (replayedTx) {
+        return c.json({ error: "Transaction receipt has already been used" }, 409);
       }
+
+      if (edition.status !== "listed") {
+        return c.json({ error: "Edition is not currently listed for sale" }, 409);
+      }
+
+      if (reservationId) {
+        const activeReservations = await store.getActiveReservations(collectionId, nowIso);
+        const reservationRows = activeReservations.filter((r) => r.id === reservationId);
+        if (reservationRows.length === 0) {
+          return c.json({ error: "Reservation not found or expired for this collection" }, 409);
+        }
+        const matchedRes = reservationRows.find(
+          (r) => r.serial === payload.serial && r.buyerAddress === buyerAddress,
+        );
+        if (!matchedRes) {
+          return c.json({ error: "Reservation does not match this serial or buyer" }, 409);
+        }
+      }
+
+      // Cross-check live catalog state when RPC catalog is reachable: a settled buy_nft
+      // consumes the listing so it must no longer be active on-chain.
+      const liveListingCheck = await fetchLiveListingOnChain(config, fetchImpl, collectionId, payload.serial);
+      if (liveListingCheck.ok && liveListingCheck.listing !== null) {
+        return c.json(
+          { error: "Listing is still live on-chain; purchase is not settled" },
+          409,
+        );
+      }
+
+      const soldPrice = onChainAsk;
 
       const updatedEdition = await store.updateEdition(collectionId, payload.serial, {
         status: "sold",
@@ -1159,19 +1297,13 @@ export function registerDropsRoutes(app: Hono, options: RegisterDropsRoutesOptio
         listingExpiryHeight: null,
       });
 
-      // Clear any reservation on this serial (even if held by a different buyer who lost the on-chain race).
+      // Clear ONLY this confirmed serial's reservation row (even if held by a different buyer who
+      // lost the on-chain race), leaving any other serials in a multi-buy reservation locked.
       await store.releaseReservationBySerial(collectionId, payload.serial);
-      if (payload.reservationId) {
-        await store.releaseReservation({
-          collectionId,
-          reservationId: payload.reservationId,
-          buyerAddress,
-        });
-      }
 
-      const allEditions = await store.getEditions(collectionId);
-      const listedCount = allEditions.filter((e) => e.status === "listed").length;
-      const soldCount = allEditions.filter((e) => e.status === "sold").length;
+      const refreshedEditions = await store.getEditions(collectionId);
+      const listedCount = refreshedEditions.filter((e) => e.status === "listed").length;
+      const soldCount = refreshedEditions.filter((e) => e.status === "sold").length;
       const updatedDrop = await store.updateDrop(collectionId, { listedCount, soldCount });
 
       await store.addActivity({
@@ -1239,7 +1371,8 @@ export function registerDropsRoutes(app: Hono, options: RegisterDropsRoutesOptio
       if (!verifyCreatorToken(token, row.creatorTokenHash)) {
         return c.json({ error: "Invalid creator token" }, 403);
       }
-      const edition = await store.getEdition(collectionId, payload.serial);
+      const allEditions = await store.getEditions(collectionId);
+      const edition = allEditions.find((e) => e.serial === payload.serial);
       if (!edition) {
         return c.json({ error: "Edition not found" }, 404);
       }
@@ -1255,8 +1388,64 @@ export function registerDropsRoutes(app: Hono, options: RegisterDropsRoutesOptio
         return c.json({ error: "Verified receipt txid does not match submitted txid" }, 400);
       }
 
-      let askMicronoid: string | null = edition.askMicronoid ?? null;
+      const native = verified.native;
+      const expectedOperation = payload.action === "list" ? "list_nft" : "cancel_listing";
+      if (!native || native.operation !== expectedOperation) {
+        return c.json({ error: `Verified receipt is not a ${expectedOperation} transaction` }, 400);
+      }
+      if (native.authority !== row.creatorAddress) {
+        return c.json(
+          { error: "Verified receipt authority does not match drop creatorAddress" },
+          400,
+        );
+      }
+      if (native.nft_inputs.length !== 1 || native.nft_outputs.length !== 1) {
+        return c.json(
+          { error: `Verified ${expectedOperation} receipt must have exactly one NFT input and output` },
+          400,
+        );
+      }
+      const nftIn = native.nft_inputs[0]!;
+      const nftOut = native.nft_outputs[0]!;
+
+      let askMicronoid: string | null = null;
+      let listingExpiryHeight: number | null = null;
+
       if (payload.action === "list") {
+        if (
+          nftIn.collection_id !== collectionId ||
+          nftIn.serial !== payload.serial ||
+          nftIn.listed !== false ||
+          nftIn.owner !== row.creatorAddress
+        ) {
+          return c.json(
+            { error: "Verified list_nft receipt input does not match this unlisted creator NFT" },
+            400,
+          );
+        }
+        if (
+          nftOut.collection_id !== collectionId ||
+          nftOut.serial !== payload.serial ||
+          nftOut.listed !== true ||
+          nftOut.owner !== row.creatorAddress ||
+          nftOut.ask_micronoid === null ||
+          nftOut.expiry_height === null
+        ) {
+          return c.json(
+            { error: "Verified list_nft receipt output does not match this collectionId and serial" },
+            400,
+          );
+        }
+
+        const onChainAsk = parseCanonicalAskMicronoid(nftOut.ask_micronoid);
+        if (!onChainAsk) {
+          return c.json({ error: "Verified list_nft receipt contains an invalid ask_micronoid" }, 400);
+        }
+        const onChainExpiry = nftOut.expiry_height;
+        if (!Number.isSafeInteger(onChainExpiry) || onChainExpiry < 1) {
+          return c.json({ error: "Verified list_nft receipt contains an invalid expiry_height" }, 400);
+        }
+
         if (payload.askMicronoid !== undefined && payload.askMicronoid !== null && payload.askMicronoid !== "") {
           const parsedAsk = parseCanonicalAskMicronoid(payload.askMicronoid);
           if (!parsedAsk) {
@@ -1267,24 +1456,124 @@ export function registerDropsRoutes(app: Hono, options: RegisterDropsRoutesOptio
               400,
             );
           }
-          askMicronoid = parsedAsk;
-        } else {
-          askMicronoid = row.mintPriceMicronoid;
+          if (parsedAsk !== onChainAsk) {
+            return c.json(
+              { error: "Submitted askMicronoid does not match verified on-chain listing ask" },
+              400,
+            );
+          }
+        }
+        if (payload.expiryHeight !== undefined && payload.expiryHeight !== null) {
+          if (
+            typeof payload.expiryHeight !== "number" ||
+            !Number.isSafeInteger(payload.expiryHeight) ||
+            payload.expiryHeight < 1 ||
+            payload.expiryHeight !== onChainExpiry
+          ) {
+            return c.json(
+              { error: "Submitted expiryHeight does not match verified on-chain listing expiry" },
+              400,
+            );
+          }
+        }
+
+        askMicronoid = onChainAsk;
+        listingExpiryHeight = onChainExpiry;
+
+        // Idempotent replay for the exact same list_nft receipt on this serial.
+        if (
+          edition.status === "listed" &&
+          edition.listedTxid === txid &&
+          edition.askMicronoid === onChainAsk &&
+          edition.listingExpiryHeight === onChainExpiry
+        ) {
+          const nowMs = Date.now();
+          return c.json(
+            {
+              drop: toDropSummary(row, nowMs, verified.height),
+              edition,
+              serverNow: new Date(nowMs).toISOString(),
+              currentHeight: verified.height,
+            },
+            200,
+          );
+        }
+
+        // Prevent cross-serial or cross-action replay of an already-used txid.
+        const txAlreadyUsed = allEditions.some(
+          (e) => e.soldTxid === txid || (e.serial !== payload.serial && e.listedTxid === txid),
+        );
+        if (txAlreadyUsed) {
+          return c.json({ error: "Transaction receipt has already been used" }, 409);
+        }
+
+        // Cross-check live catalog state when reachable: listing must still be live at the exact terms.
+        const liveCheck = await fetchLiveListingOnChain(config, fetchImpl, collectionId, payload.serial);
+        if (liveCheck.ok) {
+          if (!liveCheck.listing) {
+            return c.json({ error: "Listing is not currently live on-chain" }, 409);
+          }
+          if (
+            liveCheck.listing.askMicronoid !== onChainAsk ||
+            liveCheck.listing.expiryHeight !== onChainExpiry
+          ) {
+            return c.json(
+              { error: "On-chain listing terms do not match verified receipt" },
+              409,
+            );
+          }
         }
       } else {
-        askMicronoid = null;
+        if (
+          nftIn.collection_id !== collectionId ||
+          nftIn.serial !== payload.serial ||
+          nftIn.listed !== true ||
+          nftIn.owner !== row.creatorAddress
+        ) {
+          return c.json(
+            { error: "Verified cancel_listing receipt input does not match this live creator listing" },
+            400,
+          );
+        }
+        if (
+          nftOut.collection_id !== collectionId ||
+          nftOut.serial !== payload.serial ||
+          nftOut.listed !== false ||
+          nftOut.owner !== row.creatorAddress
+        ) {
+          return c.json(
+            { error: "Verified cancel_listing receipt output does not match this collectionId and serial" },
+            400,
+          );
+        }
+
+        const txAlreadyUsed = allEditions.some(
+          (e) => e.soldTxid === txid || e.listedTxid === txid,
+        );
+        if (txAlreadyUsed) {
+          return c.json({ error: "Transaction receipt has already been used" }, 409);
+        }
+
+        // Reject if another serial already logged this txid in activity.
+        const recentActivity = await store.getActivity(collectionId, 500);
+        if (recentActivity.some((a) => a.txid === txid && a.serial !== payload.serial)) {
+          return c.json({ error: "Transaction receipt has already been used" }, 409);
+        }
+
+        // Cross-check live catalog state when reachable: cancelled listing must no longer be live.
+        const liveCheck = await fetchLiveListingOnChain(config, fetchImpl, collectionId, payload.serial);
+        if (liveCheck.ok && liveCheck.listing !== null) {
+          return c.json(
+            { error: "Listing is still live on-chain; cancellation is not settled" },
+            409,
+          );
+        }
       }
 
       const updatedEdition = await store.updateEdition(collectionId, payload.serial, {
         status: payload.action === "list" ? "listed" : "cancelled",
         askMicronoid,
-        listingExpiryHeight:
-          payload.action === "list" &&
-          typeof payload.expiryHeight === "number" &&
-          Number.isSafeInteger(payload.expiryHeight) &&
-          payload.expiryHeight >= 1
-            ? payload.expiryHeight
-            : null,
+        listingExpiryHeight,
         listedTxid: payload.action === "list" ? txid : edition.listedTxid ?? null,
       });
 
@@ -1292,9 +1581,9 @@ export function registerDropsRoutes(app: Hono, options: RegisterDropsRoutesOptio
         await store.releaseReservationBySerial(collectionId, payload.serial);
       }
 
-      const allEditions = await store.getEditions(collectionId);
-      const listedCount = allEditions.filter((e) => e.status === "listed").length;
-      const soldCount = allEditions.filter((e) => e.status === "sold").length;
+      const refreshedEditions = await store.getEditions(collectionId);
+      const listedCount = refreshedEditions.filter((e) => e.status === "listed").length;
+      const soldCount = refreshedEditions.filter((e) => e.status === "sold").length;
       const updatedDrop = await store.updateDrop(collectionId, { listedCount, soldCount });
 
       await store.addActivity({

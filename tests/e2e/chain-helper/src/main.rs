@@ -314,6 +314,75 @@ fn cmd_verify_receipt() -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
+#[derive(Deserialize)]
+struct BumpPlanReq {
+    parent_header_hex: String,
+    owner: String,
+    chain_id: String,
+    epoch_anchor: String,
+    request_json: String,
+    unsigned_intent_hex: String,
+    nonce: u32,
+}
+
+#[derive(Serialize)]
+struct BumpPlanResp {
+    unsigned_intent_hex: String,
+    intent_id: String,
+    plan_id: String,
+}
+
+fn cmd_bump_plan() -> Result<String, String> {
+    let req: BumpPlanReq = serde_json::from_str(&read_stdin()?).map_err(|e| e.to_string())?;
+    let parent_bytes =
+        hex::decode(req.parent_header_hex.trim()).map_err(|e| format!("invalid parent hex: {e}"))?;
+    let parent = BlockHeader::from_bytes(&parent_bytes)?;
+    let owner = Address::parse(req.owner.trim()).map_err(|e| e.to_string())?;
+    let chain = decode_digest(&req.chain_id)?;
+    let epoch = decode_digest(&req.epoch_anchor)?;
+    let intent_bytes = hex::decode(req.unsigned_intent_hex.trim())
+        .map_err(|e| format!("invalid unsigned_intent_hex: {e}"))?;
+
+    let mut intent = NativeIntent::from_bytes(&intent_bytes).map_err(|e| e.to_string())?;
+    if intent.pages.len() < 2 {
+        return Err("expected at least 2 pages in native intent".into());
+    }
+    let body = &mut intent.pages[1].body;
+    // Bump the last live output's slot_index so logical_txid changes while keeping
+    // collection_id, amounts, owners, openings, and fee completely untouched.
+    let live_out_count = body.live_output_count();
+    if live_out_count == 0 {
+        return Err("expected at least 1 live output in page 1".into());
+    }
+    let out_idx = live_out_count - 1;
+    let base_slot = body.outputs[out_idx].slot_index;
+    body.outputs[out_idx].slot_index = base_slot.wrapping_add(req.nonce.saturating_mul(100) + 17);
+
+    let candidate_height = parent.height.checked_add(1).ok_or("height overflow")?;
+    let facts = intent
+        .checked(chain, candidate_height)
+        .map_err(|e| e.to_string())?;
+    let new_intent_bytes = intent.to_bytes().map_err(|e| e.to_string())?;
+
+    let request_bytes = req.request_json.as_bytes();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"NOIDNativeClientPlan1");
+    hasher.update(&parent_bytes);
+    hasher.update(&owner.0);
+    hasher.update(&epoch);
+    hasher.update(&(request_bytes.len() as u32).to_le_bytes());
+    hasher.update(request_bytes);
+    hasher.update(&new_intent_bytes);
+    let plan_id = hex::encode(hasher.finalize().as_bytes());
+
+    serde_json::to_string(&BumpPlanResp {
+        unsigned_intent_hex: hex::encode(&new_intent_bytes),
+        intent_id: hex::encode(facts.pages.logical_txid.0),
+        plan_id,
+    })
+    .map_err(|e| e.to_string())
+}
+
 fn main() {
     let sub = std::env::args().nth(1).unwrap_or_default();
     let res = match sub.as_str() {
@@ -321,8 +390,9 @@ fn main() {
         "header-info" => cmd_header_info(),
         "build-block" => cmd_build_block(),
         "verify-receipt" => cmd_verify_receipt(),
+        "bump-plan" => cmd_bump_plan(),
         _ => Err(format!(
-            "usage: e2e-chain-helper <logical-txid|header-info|build-block|verify-receipt>"
+            "usage: e2e-chain-helper <logical-txid|header-info|build-block|verify-receipt|bump-plan>"
         )),
     };
     match res {

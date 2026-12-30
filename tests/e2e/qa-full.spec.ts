@@ -9,8 +9,7 @@ import { startE2eMediaStub, type E2eMediaStub } from "./media-stub.js";
 import { startE2eRpcStub, type E2eRpcStub } from "./rpc-stub.js";
 import { startE2eAppServer, type E2eAppServer } from "./static-server.js";
 
-const BRAIN_DIR =
-  "/home/michael/.gemini/antigravity/brain/a1db410f-a769-4449-8dcb-b2056b0978af";
+const SCREENSHOT_DIR = "/tmp/pylon-qa-polish";
 const STUB_PYLON_API_KEY = "pyl_sk_qa_full_never_leak_api_key";
 const UNRELATED_COLLECTION_ID = "d".repeat(64);
 
@@ -115,7 +114,7 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
   test("Stage 1 -> Stage 2 -> Stage 3 (+ auto-publish) -> Stage 4 (scoped Drops) -> Stage 5 (multi-buy, caps, Creator Manager) + keyboard nav + responsive", async ({
     page,
   }) => {
-    mkdirSync(BRAIN_DIR, { recursive: true });
+    mkdirSync(SCREENSHOT_DIR, { recursive: true });
     const rpcStub: E2eRpcStub = await startE2eRpcStub({ apiKey: STUB_PYLON_API_KEY });
     // Seed an UNRELATED collection on-chain to verify Drops directory NEVER leaks it!
     rpcStub.seedCollection({
@@ -269,6 +268,11 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
         "true",
       );
 
+      await page.screenshot({
+        path: path.join(SCREENSHOT_DIR, "01-studio.png"),
+        fullPage: true,
+      });
+
       // --- STAGE 2: GENERATE ---
       await page.locator("#tab-generate").click();
       await page.getByTestId("gen-name").fill("QA Heroes");
@@ -297,6 +301,11 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
       await expect(page.getByTestId("gen-edition-card")).toHaveCount(4);
       const secondRunText = await page.getByTestId("gen-edition-card").allInnerTexts();
       expect(secondRunText).toEqual(firstRunText);
+
+      await page.screenshot({
+        path: path.join(SCREENSHOT_DIR, "02-generate.png"),
+        fullPage: true,
+      });
 
       // Export Asset Pack zip
       const packDlP = page.waitForEvent("download");
@@ -327,6 +336,31 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
       await page.getByTestId("launch-list-enabled").check();
       await page.getByLabel("Editions to List").selectOption("all");
       await page.getByTestId("launch-drops-enabled").check();
+
+      // Verify concise allowlist/caps enforcement note is visible
+      await expect(page.getByTestId("launch-caps-note")).toBeVisible();
+      await expect(page.getByTestId("launch-caps-note")).toContainText("permissionless");
+
+      // Verify list_now warning banner appears with future startAt AND with allowlist,
+      // and disappears when switched to list_when_live.
+      await page.getByTestId("launch-drops-listing-strategy").selectOption("list_now");
+      await expect(page.getByTestId("launch-list-now-warning")).toHaveCount(0);
+      await page.getByTestId("launch-drops-start-at").fill("2030-01-02T12:00");
+      await expect(page.getByTestId("launch-list-now-warning")).toBeVisible();
+      await expect(page.getByTestId("launch-list-now-warning")).toContainText("list_when_live");
+      await page.getByTestId("launch-list-now-warning").scrollIntoViewIfNeeded();
+      await page.screenshot({
+        path: path.join(SCREENSHOT_DIR, "03-launch-list-now-warning.png"),
+        fullPage: true,
+      });
+      await page.getByTestId("launch-drops-listing-strategy").selectOption("list_when_live");
+      await expect(page.getByTestId("launch-list-now-warning")).toHaveCount(0);
+      await page.getByTestId("launch-drops-listing-strategy").selectOption("list_now");
+      await page.getByTestId("launch-drops-start-at").fill("");
+      await page.getByTestId("launch-drops-allowlist-enabled").check();
+      await expect(page.getByTestId("launch-list-now-warning")).toBeVisible();
+      await page.getByTestId("launch-drops-allowlist-enabled").uncheck();
+      await expect(page.getByTestId("launch-list-now-warning")).toHaveCount(0);
 
       // Validation check 1: 0 price rejected
       await page.getByTestId("launch-drops-price").fill("0");
@@ -382,7 +416,7 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
       await assertAllVisibleImagesLoaded(page, "Launch published previews");
 
       await page.screenshot({
-        path: path.join(BRAIN_DIR, "qa-01-launch-drops-published.png"),
+        path: path.join(SCREENSHOT_DIR, "04-launch-drops-published.png"),
         fullPage: true,
       });
 
@@ -438,6 +472,51 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
       await expect(page.getByTestId("drop-eligibility-result")).toContainText(/cannot buy|0/i);
       await expect(page.getByTestId("drop-buy-submit-btn")).toBeDisabled();
 
+      // --- SPOOFING-REJECTION CHECK (via real confirmed receipt from multi-buy) ---
+      const confirmPurchaseReq = appServer.apiRequests.find(
+        (r) => r.method === "POST" && r.url.endsWith("/confirm-purchase"),
+      );
+      expect(confirmPurchaseReq).toBeTruthy();
+      const legConfirmPayload = JSON.parse(confirmPurchaseReq!.rawBody) as {
+        buyerAddress: string;
+        serial: number;
+        txid: string;
+        receiptHex: string;
+        priceMicronoid?: string;
+      };
+      const spoofedSerialRes = await fetch(
+        `${appServer.baseUrl}/api/drops/${rpcStub.fixtureCollectionId}/confirm-purchase`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            buyerAddress: legConfirmPayload.buyerAddress,
+            serial: 3,
+            txid: legConfirmPayload.txid,
+            receiptHex: legConfirmPayload.receiptHex,
+          }),
+        },
+      );
+      expect([400, 409]).toContain(spoofedSerialRes.status);
+      const spoofedPriceRes = await fetch(
+        `${appServer.baseUrl}/api/drops/${rpcStub.fixtureCollectionId}/confirm-purchase`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            buyerAddress: legConfirmPayload.buyerAddress,
+            serial: legConfirmPayload.serial,
+            txid: legConfirmPayload.txid,
+            receiptHex: legConfirmPayload.receiptHex,
+            priceMicronoid: "9999999",
+          }),
+        },
+      );
+      expect([400, 409]).toContain(spoofedPriceRes.status);
+      await expect(
+        page.locator('[data-testid="drop-edition-card"][data-serial="3"]'),
+      ).toHaveAttribute("data-edition-status", "listed");
+
       // Creator Manager: save real token, test wrong token rejection, edit metadata, cancel & relist #3!
       const savedToken = await page.evaluate(() => {
         const raw = window.localStorage.getItem("pylon_drop_manage_tokens") ?? "{}";
@@ -454,9 +533,30 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
       await page.getByTestId("drop-creator-token-input").fill(savedToken);
       await page.getByTestId("drop-creator-token-save-btn").click();
       await expect(page.getByTestId("drop-manager-save-btn")).toBeVisible();
+      await expect(page.getByTestId("drop-manager-caps-note")).toBeVisible();
+      await expect(page.getByTestId("drop-manager-caps-note")).toContainText("permissionless");
       await page.getByTestId("drop-manager-description").fill("Updated via Creator Manager QA.");
       await page.getByTestId("drop-manager-save-btn").click();
       await expect(page.getByTestId("drop-status-banner")).toContainText(/saved|updated/i);
+
+      // Spoofing check on confirm-listing: reject using buy_nft receipt for list action
+      const spoofedListRes = await fetch(
+        `${appServer.baseUrl}/api/drops/${rpcStub.fixtureCollectionId}/confirm-listing`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Creator-Token": savedToken,
+          },
+          body: JSON.stringify({
+            action: "list",
+            serial: 3,
+            txid: legConfirmPayload.txid,
+            receiptHex: legConfirmPayload.receiptHex,
+          }),
+        },
+      );
+      expect([400, 409]).toContain(spoofedListRes.status);
 
       // Cancel listing on #3, then relist #3!
       await page.getByTestId("drop-creator-cancel-3").click();
@@ -474,9 +574,10 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
         "Updated via Creator Manager QA.",
       );
       await expect(page.getByTestId("drop-detail-progress-text")).toContainText("2 / 4");
+      await expect(page.getByTestId("drop-manager-caps-note")).toBeVisible();
 
       await page.screenshot({
-        path: path.join(BRAIN_DIR, "qa-02-drop-detail-after-buy.png"),
+        path: path.join(SCREENSHOT_DIR, "05-drop-detail-creator-manager.png"),
         fullPage: true,
       });
 
@@ -507,7 +608,7 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
       await expect(page.getByTestId("drop-card")).toHaveCount(1);
 
       await page.screenshot({
-        path: path.join(BRAIN_DIR, "qa-03-drops-directory-desktop.png"),
+        path: path.join(SCREENSHOT_DIR, "06-drops-directory-desktop.png"),
         fullPage: true,
       });
 
@@ -520,8 +621,59 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
         await page.waitForTimeout(100);
         await assertNoHorizontalOverflow(page, vp.label);
       }
+
+      // Assert 390x844 stacked mobile toolbar layout
+      const mobileToolbar = await page.evaluate(() => {
+        const controls = document.querySelector(".toolbar-controls") as HTMLElement | null;
+        const search = document.querySelector(
+          '[data-testid="drops-search-input"]',
+        ) as HTMLInputElement | null;
+        const sort = document.querySelector(
+          ".toolbar-controls select",
+        ) as HTMLSelectElement | null;
+        if (!controls || !search || !sort) {
+          return { found: false as const };
+        }
+        const controlsStyle = getComputedStyle(controls);
+        const searchStyle = getComputedStyle(search);
+        const controlsRect = controls.getBoundingClientRect();
+        const searchRect = search.getBoundingClientRect();
+        const sortRect = sort.getBoundingClientRect();
+        const canvas = document.createElement("canvas");
+        const ctx = canvas.getContext("2d");
+        let placeholderTextWidth = 0;
+        if (ctx) {
+          ctx.font = `${searchStyle.fontWeight} ${searchStyle.fontSize} ${searchStyle.fontFamily}`;
+          placeholderTextWidth = ctx.measureText(search.placeholder || "").width;
+        }
+        const padLeft = parseFloat(searchStyle.paddingLeft) || 0;
+        const padRight = parseFloat(searchStyle.paddingRight) || 0;
+        const availablePlaceholderWidth = search.clientWidth - padLeft - padRight;
+        return {
+          found: true as const,
+          flexDirection: controlsStyle.flexDirection,
+          controlsWidth: controlsRect.width,
+          searchWidth: searchRect.width,
+          sortWidth: sortRect.width,
+          sortStackedBelowSearch: sortRect.top >= searchRect.bottom - 1,
+          placeholder: search.placeholder,
+          placeholderTextWidth,
+          availablePlaceholderWidth,
+        };
+      });
+      expect(mobileToolbar.found).toBe(true);
+      if (mobileToolbar.found) {
+        expect(mobileToolbar.flexDirection).toBe("column");
+        expect(mobileToolbar.sortStackedBelowSearch).toBe(true);
+        expect(mobileToolbar.sortWidth).toBeGreaterThanOrEqual(mobileToolbar.controlsWidth - 2);
+        expect(mobileToolbar.searchWidth).toBeGreaterThanOrEqual(mobileToolbar.controlsWidth - 2);
+        expect(mobileToolbar.availablePlaceholderWidth).toBeGreaterThanOrEqual(
+          mobileToolbar.placeholderTextWidth,
+        );
+      }
+
       await page.screenshot({
-        path: path.join(BRAIN_DIR, "qa-04-drops-mobile.png"),
+        path: path.join(SCREENSHOT_DIR, "07-drops-directory-mobile.png"),
         fullPage: true,
       });
 

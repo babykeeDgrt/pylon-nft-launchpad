@@ -128,6 +128,29 @@
   let dropsCostPreview = $derived(
     dropsParsedPriceMicronoid ? getDropCostSummary(dropsParsedPriceMicronoid, 1) : null,
   );
+  let dropsHasFutureStartAt = $derived.by(() => {
+    const iso = datetimeLocalUtcToIso(dropsStartAtLocal);
+    if (!iso) return false;
+    return Date.parse(iso) > Date.now();
+  });
+  let dropsHasFutureStartHeight = $derived.by(() => {
+    const raw =
+      dropsStartHeight === null || dropsStartHeight === undefined
+        ? ""
+        : String(dropsStartHeight).trim();
+    if (!raw) return false;
+    const parsed = Number(raw);
+    if (!Number.isInteger(parsed) || parsed <= 0) return false;
+    if (chainStatus && Number.isFinite(chainStatus.height)) {
+      return parsed > chainStatus.height;
+    }
+    return true;
+  });
+  let showListNowWarning = $derived(
+    dropsEnabled &&
+      dropsListingStrategy === "list_now" &&
+      (dropsHasFutureStartAt || dropsHasFutureStartHeight || dropsAllowlistEnabled),
+  );
 
   let queueSteps = $state<QueueStep[]>([]);
   let receipts = $state<SavedReceiptRecord[]>([]);
@@ -1638,6 +1661,26 @@
             </label>
           {/if}
         </div>
+
+        {#if showListNowWarning}
+          <div class="warn-banner" role="status" data-testid="launch-list-now-warning">
+            <strong class="warn-banner-title">
+              Early-purchase warning: <span class="mono">list_now</span> publishes on-chain immediately
+            </strong>
+            <p class="warn-banner-body">
+              <span class="mono">list_nft</span> publishes immediately to Parano1d's public L1
+              orderbook, so collectors on Noidium or direct RPC can buy before the countdown ends or
+              outside your allowlist. Use <span class="mono">list_when_live</span> to keep editions
+              unlisted until launch time and prevent early sniping.
+            </p>
+          </div>
+        {/if}
+
+        <p class="field-hint enforcement-note" data-testid="launch-caps-note">
+          Allowlist rules and per-address / per-tx caps are enforced by the Launchpad checkout flow.
+          Once a <span class="mono">list_nft</span> listing is live on-chain, the L1 orderbook
+          itself is permissionless.
+        </p>
       {/if}
     </div>
 
@@ -2117,6 +2160,34 @@
     font-size: 0.79rem;
     color: #bae6fd;
     line-height: 1.45;
+  }
+
+  .warn-banner {
+    padding: 0.65rem 0.82rem;
+    border-radius: var(--radius-sm);
+    background: var(--warn-dim);
+    border: 1px solid var(--warn-border);
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+  }
+
+  .warn-banner-title {
+    font-size: 0.8rem;
+    font-weight: 600;
+    color: var(--accent-strong);
+    line-height: 1.35;
+  }
+
+  .warn-banner-body {
+    margin: 0;
+    font-size: 0.77rem;
+    color: var(--text);
+    line-height: 1.45;
+  }
+
+  .enforcement-note {
+    margin: 0;
   }
 
   .wallet-form {

@@ -1534,6 +1534,12 @@
           </label>
         </div>
 
+        <p class="enforcement-note" data-testid="drop-manager-caps-note">
+          Allowlist rules and per-address / per-tx caps are enforced by the Launchpad checkout flow.
+          Once a <span class="mono">list_nft</span> listing is live on-chain, the L1 orderbook
+          itself is permissionless.
+        </p>
+
         <div class="divider"></div>
 
         <div class="allowlist-editor">
@@ -1994,6 +2000,13 @@
   .soft-cap-note {
     font-size: 0.74rem;
     color: var(--text-subtle);
+  }
+
+  .enforcement-note {
+    margin: 0;
+    font-size: 0.74rem;
+    color: var(--text-subtle);
+    line-height: 1.42;
   }
 
   .two-col {

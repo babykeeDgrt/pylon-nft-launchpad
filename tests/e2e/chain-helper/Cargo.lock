@@ -111,6 +111,7 @@ name = "e2e-chain-helper"
 version = "0.1.0"
 dependencies = [
  "bincode",
+ "blake3",
  "hex",
  "noid_poseidon2b",
  "noid_tx",

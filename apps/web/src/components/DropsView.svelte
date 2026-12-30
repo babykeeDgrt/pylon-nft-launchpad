@@ -1007,6 +1007,17 @@
   }
 
   @media (max-width: 560px) {
+    .toolbar-controls {
+      flex-direction: column;
+      align-items: stretch;
+    }
+
+    .search-wrap,
+    .sort-wrap {
+      flex: none;
+      width: 100%;
+    }
+
     .phase-tabs {
       flex-wrap: wrap;
       overflow-x: visible;
