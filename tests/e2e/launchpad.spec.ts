@@ -11,6 +11,7 @@ import { startE2eRpcStub, type E2eRpcStub } from "./rpc-stub.js";
 import { startE2eAppServer, type E2eAppServer } from "./static-server.js";
 
 const SCREENSHOT_DIR = path.resolve(process.cwd(), "tests/e2e/screenshots");
+const ARTIFACT_DIR = "/home/michael/.gemini/antigravity/brain/4355f578-12cb-4e3f-b459-eb023f93bdf3";
 const STUB_PYLON_API_KEY = "pyl_sk_e2e_stub_secret_never_leak";
 const HEX64_RE = /^[0-9a-f]{64}$/;
 
@@ -109,6 +110,7 @@ test.describe("Pylon NFT Launchpad E2E (native parano1d-media + real WASM ZK pro
 
   test.beforeAll(async () => {
     mkdirSync(SCREENSHOT_DIR, { recursive: true });
+    mkdirSync(ARTIFACT_DIR, { recursive: true });
     rpcStub = await startE2eRpcStub({ apiKey: STUB_PYLON_API_KEY });
     mediaStub = await startE2eMediaStub({
       verifyReceipt: rpcStub.verifyReceipt,
@@ -152,6 +154,10 @@ test.describe("Pylon NFT Launchpad E2E (native parano1d-media + real WASM ZK pro
       }
     });
 
+    // Stub external Google Fonts so offline/slow egress does not stall loads or emit net::ERR_TIMED_OUT.
+    await page.route(/https:\/\/fonts\.(googleapis|gstatic)\.com\//, (route) =>
+      route.fulfill({ status: 200, contentType: "text/css", body: "" }),
+    );
     await page.goto(appServer.baseUrl, { waitUntil: "networkidle" });
 
     // Default landing is Drops; diagnostics panels are gone.
@@ -321,7 +327,66 @@ test.describe("Pylon NFT Launchpad E2E (native parano1d-media + real WASM ZK pro
 
     await page.getByTestId("launch-list-enabled").check();
     await page.getByTestId("launch-list-price").fill("1.5");
+
+    const submitCountBeforeLaunch = rpcStub.requests.filter(
+      (r) => r.method === "paranoid_submitTxIntent",
+    ).length;
+
+    // Clicking Launch opens the approval modal with real collection/supply/wallet/planned steps.
     await page.getByTestId("launch-start-btn").click();
+    const launchModal = page.getByTestId("launch-approval-modal");
+    await expect(launchModal).toBeVisible();
+    await expect(launchModal).toContainText("Confirm Collection Launch");
+    await expect(launchModal).toContainText("Pylon Genesis E2E");
+    await expect(launchModal).toContainText("4 editions");
+    await expect(launchModal.locator(`[title="${rpcStub.fixtureAddress}"]`)).toBeVisible();
+    await expect(launchModal).toContainText("Paid on-chain (calculated on prove)");
+    await expect(launchModal).toContainText(/Create collection/i);
+    await expect(launchModal).toContainText(/Mint batch/i);
+    await expect(launchModal).toContainText(/List 4 NFTs|List 1 NFT/i);
+    await expect(launchModal).toContainText(/Publish 5 manifests/i);
+    await expect(page.getByTestId("launch-approve-confirm-btn")).toHaveText(/Prove & Launch/);
+
+    // Zero horizontal overflow at 1280x800 and 390x844 while Launch modal is open.
+    for (const vp of [
+      { width: 1280, height: 800 },
+      { width: 390, height: 844 },
+    ]) {
+      await page.setViewportSize(vp);
+      await page.waitForTimeout(100);
+      const overflow = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      }));
+      expect(
+        overflow.scrollWidth,
+        `Launch modal horizontal overflow at ${vp.width}x${vp.height}`,
+      ).toBeLessThanOrEqual(overflow.innerWidth + 1);
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.waitForTimeout(100);
+    await page.screenshot({ path: path.join(ARTIFACT_DIR, "launch-modal-desktop.png") });
+
+    // Cancel closes the modal WITHOUT broadcasting any tx.
+    await page.getByTestId("launch-approve-cancel-btn").click();
+    await expect(launchModal).toBeHidden();
+    expect(
+      rpcStub.requests.filter((r) => r.method === "paranoid_submitTxIntent").length,
+    ).toBe(submitCountBeforeLaunch);
+
+    // Reopen and confirm via Prove & Launch; modal locks while running and shows Done on completion.
+    await page.getByTestId("launch-start-btn").click();
+    await expect(launchModal).toBeVisible();
+    await page.getByTestId("launch-approve-confirm-btn").click();
+    await expect(launchModal).toHaveAttribute("aria-busy", "true", { timeout: 5_000 });
+    await expect(page.getByTestId("launch-approve-cancel-btn")).toBeDisabled();
+    await expect(page.getByTestId("launch-approve-confirm-btn")).toBeDisabled();
+    await page.keyboard.press("Escape");
+    await expect(launchModal).toBeVisible();
+
+    await expect(launchModal).toContainText("Collection launched!", { timeout: 150_000 });
+    await page.getByTestId("launch-approve-cancel-btn").click();
+    await expect(launchModal).toBeHidden();
 
     // Wait for full queue: create_collection -> mint_nfts (-32041 retry!) -> list_nft + media 503 retry!
     await expect(page.getByTestId("launch-handoff")).toBeVisible({ timeout: 150_000 });

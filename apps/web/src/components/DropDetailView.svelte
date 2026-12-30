@@ -64,6 +64,10 @@
   } from "../lib/launch";
   import { getProverClient } from "../lib/prover";
   import { walletStore } from "../lib/wallet";
+  import TxApprovalModal, {
+    type TxApprovalRow,
+    type TxApprovalStep,
+  } from "./TxApprovalModal.svelte";
 
   interface Props {
     collectionId: string;
@@ -115,7 +119,22 @@
   let buyQuantityInput = $state(1);
   let isBuying = $state(false);
   let buyProgress = $state<string[]>([]);
+  let buyError = $state<string | null>(null);
   let activeReservation = $state<ReserveEditionsResponse | null>(null);
+
+  // Explicit buy approval modal state
+  let buyModalOpen = $state(false);
+  let buyModalDone = $state(false);
+  let buyModalStatus = $state<string | null>(null);
+  let buyDoneTitle = $state("Purchase confirmed!");
+  let buyDoneLines = $state<string[]>([]);
+  let buyActiveStep = $state<"idle" | "reserve" | "edition" | "done" | "error">("idle");
+  let buyFailedStage = $state<"reserve" | "edition" | null>(null);
+  let buyCurrentSerial = $state<number | null>(null);
+  let buyPlannedSerials = $state<number[]>([]);
+  let buyConfirmedSerials = $state<number[]>([]);
+  let buySnapshotRows = $state<TxApprovalRow[] | null>(null);
+  let buySnapshotCount = $state<number | null>(null);
 
   // Creator Manager state
   let creatorTokenInput = $state("");
@@ -186,6 +205,222 @@
   );
   let unitCost = $derived(getDropCostSummary(effectivePriceMicronoid, 1));
   let totalCost = $derived(getDropCostSummary(effectivePriceMicronoid, checkoutQuantity));
+
+  let buyPricingSummary = $derived.by(() => {
+    const qty = checkoutQuantity;
+    const feePerUnit = unitCost ? BigInt(unitCost.feeCreditMicronoid) : 0n;
+    try {
+      const asks =
+        selectedSerials.length > 0
+          ? selectedSerials.map((serial) => {
+              const ed = detail?.editions.find((e) => e.serial === serial);
+              return BigInt(ed?.askMicronoid ?? effectivePriceMicronoid);
+            })
+          : Array.from({ length: qty }, () => BigInt(effectivePriceMicronoid));
+
+      const totalAsk = asks.reduce((sum, a) => sum + a, 0n);
+      const firstAsk = asks[0] ?? 0n;
+      const allUniform = asks.every((a) => a === firstAsk);
+      const totalFeeCredit = feePerUnit * BigInt(asks.length);
+      const grandTotal = totalAsk + totalFeeCredit;
+
+      return {
+        qty: asks.length,
+        firstAsk,
+        allUniform,
+        totalAsk,
+        totalFeeCredit,
+        grandTotal,
+      };
+    } catch {
+      const fallbackAsk = totalCost ? BigInt(totalCost.totalAskMicronoid) : 0n;
+      const fallbackFee = totalCost ? BigInt(totalCost.totalFeeCreditMicronoid) : 0n;
+      const fallbackGrand = totalCost ? BigInt(totalCost.grandTotalMicronoid) : fallbackAsk + fallbackFee;
+      return {
+        qty,
+        firstAsk: unitCost ? BigInt(unitCost.askMicronoid) : 0n,
+        allUniform: true,
+        totalAsk: fallbackAsk,
+        totalFeeCredit: fallbackFee,
+        grandTotal: fallbackGrand,
+      };
+    }
+  });
+
+  let buyModalLiveRows = $derived.by<TxApprovalRow[]>(() => {
+    if (!drop || !wallet) return [];
+    const { qty, firstAsk, allUniform, totalAsk, totalFeeCredit, grandTotal } = buyPricingSummary;
+    const editionLabel =
+      selectedSerials.length > 0
+        ? `#${selectedSerials.join(", #")} (${qty} NFT${qty === 1 ? "" : "s"})`
+        : `${qty} NFT${qty === 1 ? "" : "s"}`;
+
+    let itemPriceValue: string;
+    if (totalAsk === 0n) {
+      itemPriceValue = "Free";
+    } else if (allUniform && isFreeMintPrice(firstAsk)) {
+      itemPriceValue =
+        qty === 1
+          ? "Free (0.000001 NOID min)"
+          : `${qty} × 0.000001 NOID (Free mint min)`;
+    } else if (allUniform) {
+      const unitStr = formatNoidCompact(firstAsk.toString());
+      itemPriceValue = qty === 1 ? `${unitStr} NOID` : `${qty} × ${unitStr} NOID`;
+    } else {
+      itemPriceValue = `${formatNoidCompact(totalAsk.toString())} NOID`;
+    }
+
+    const rows: TxApprovalRow[] = [
+      { label: "Collection", value: drop.name },
+      { label: qty === 1 ? "Edition" : "Editions", value: editionLabel, mono: true },
+      {
+        label: "Wallet",
+        value: formatShortAddress(wallet.address),
+        mono: true,
+        title: wallet.address,
+      },
+      { label: "Item price", value: itemPriceValue, mono: totalAsk > 0n },
+    ];
+
+    if (totalFeeCredit > 0n) {
+      rows.push({
+        label: "Protocol fee credit",
+        value: `+${formatNoidCompact(totalFeeCredit.toString())} NOID`,
+        mono: true,
+        title: "Noidium v2.1.0 protocol fee credit paid to the seller on-chain.",
+      });
+    }
+
+    rows.push({
+      label: "Estimated fee",
+      value: "Paid on-chain (calculated on prove)",
+    });
+
+    rows.push({
+      label: "Total item cost",
+      value: `${formatNoidCompact(grandTotal.toString())} NOID`,
+      mono: true,
+      emphasis: true,
+    });
+
+    const hasLoadedBalance =
+      (walletStore.lastRefreshedAt !== null && !walletStore.balanceError) ||
+      walletStore.spendableBalanceMicronoid > 0n;
+    if (hasLoadedBalance) {
+      const spendable = walletStore.spendableBalanceMicronoid;
+      const spendableStr = formatNoidCompact(spendable.toString());
+      if (spendable >= grandTotal) {
+        const afterStr = formatNoidCompact((spendable - grandTotal).toString());
+        rows.push({
+          label: "Spendable balance",
+          value: `${spendableStr} NOID (after: ${afterStr} NOID)`,
+          mono: true,
+          title: "Balance after item cost; on-chain network tx fee is deducted separately.",
+        });
+      } else {
+        rows.push({
+          label: "Spendable balance",
+          value: `${spendableStr} NOID`,
+          mono: true,
+          title: "Current spendable balance before item cost and network fee.",
+        });
+      }
+    } else if (walletStore.balanceLoading) {
+      rows.push({
+        label: "Spendable balance",
+        value: "Refreshing…",
+      });
+    }
+
+    return rows;
+  });
+
+  let buyModalRows = $derived(buySnapshotRows ?? buyModalLiveRows);
+
+  let buyModalSteps = $derived.by<TxApprovalStep[]>(() => {
+    const qty = buySnapshotCount ?? checkoutQuantity;
+    const serials =
+      buyPlannedSerials.length > 0 ? buyPlannedSerials : selectedSerials;
+    const reserveState: TxApprovalStep["state"] =
+      buyActiveStep === "idle"
+        ? "pending"
+        : buyActiveStep === "reserve"
+          ? "active"
+          : buyActiveStep === "error" && buyFailedStage === "reserve"
+            ? "error"
+            : "done";
+
+    const steps: TxApprovalStep[] = [
+      {
+        label: `Reserve ${qty} edition${qty === 1 ? "" : "s"}`,
+        detail:
+          serials.length > 0
+            ? `#${serials.join(", #")}`
+            : "Atomic hold before proving",
+        state: reserveState,
+      },
+    ];
+
+    if (serials.length > 0 && serials.length <= 6) {
+      for (const serial of serials) {
+        const isConfirmed = buyConfirmedSerials.includes(serial);
+        const isCurrent = buyCurrentSerial === serial;
+        const stepState: TxApprovalStep["state"] = isConfirmed
+          ? "done"
+          : buyActiveStep === "error" && buyFailedStage === "edition" && isCurrent
+            ? "error"
+            : buyActiveStep === "edition" && isCurrent
+              ? "active"
+              : buyActiveStep === "done"
+                ? "done"
+                : "pending";
+        steps.push({
+          label: `Prove & confirm Edition #${serial}`,
+          detail:
+            isConfirmed
+              ? "Confirmed on-chain"
+              : buyActiveStep === "edition" && isCurrent
+                ? "Generating ZK proof & waiting for confirmation…"
+                : "1 buy_nft transaction",
+          state: stepState,
+        });
+      }
+    } else {
+      const edState: TxApprovalStep["state"] =
+        buyActiveStep === "done"
+          ? "done"
+          : buyActiveStep === "error" && buyFailedStage === "edition"
+            ? "error"
+            : buyActiveStep === "edition"
+              ? "active"
+              : "pending";
+      steps.push({
+        label:
+          qty > 1
+            ? `Prove & confirm ${qty} buy_nft transactions`
+            : "Prove & confirm buy_nft transaction",
+        detail:
+          buyActiveStep === "edition" && buyCurrentSerial !== null
+            ? `Currently processing Edition #${buyCurrentSerial} (${buyConfirmedSerials.length}/${qty} done)`
+            : qty > 1
+              ? "Sequential proving & submission in Web Worker"
+              : "Generated locally in browser Web Worker",
+        state: edState,
+      });
+    }
+
+    return steps;
+  });
+
+  let buyModalNote = $derived(
+    checkoutQuantity > 1
+      ? "Zero-knowledge proofs are generated locally in your browser Web Worker. Your wallet secret never leaves this device. Multiple editions are proven and submitted sequentially (1 buy_nft transaction each). Keep this tab open until confirmation finishes."
+      : "Zero-knowledge proof is generated locally in your browser Web Worker. Your wallet secret never leaves this device. Keep this tab open until confirmation finishes.",
+  );
+
+  let buyModalConfirmLabel = $derived(
+    checkoutQuantity > 1 ? `Prove & Buy (${checkoutQuantity})` : "Prove & Buy",
+  );
   let hasActiveFilters = $derived(
     statusFilter !== "all" || Object.values(selectedTraits).some((v) => v !== ""),
   );
@@ -503,13 +738,57 @@
     }
   }
 
-  async function handleBuyCheckout(): Promise<void> {
-    if (!wallet || !drop) return;
-    isBuying = true;
+  function handleOpenBuyModal(): void {
+    if (!wallet || !drop || isBuying) return;
+    buyError = null;
+    buyModalDone = false;
+    buyDoneTitle = "Purchase confirmed!";
+    buyDoneLines = [];
     buyProgress = [];
+    buyModalStatus = null;
+    buyActiveStep = "idle";
+    buyFailedStage = null;
+    buyCurrentSerial = null;
+    buyPlannedSerials = [...selectedSerials];
+    buyConfirmedSerials = [];
+    buySnapshotRows = null;
+    buySnapshotCount = null;
+    buyModalOpen = true;
+  }
+
+  function handleCloseBuyModal(): void {
+    if (isBuying) return;
+    buyModalOpen = false;
+    buyModalDone = false;
+    buyError = null;
+    buyModalStatus = null;
+    buyActiveStep = "idle";
+    buyFailedStage = null;
+    buyCurrentSerial = null;
+    buySnapshotRows = null;
+    buySnapshotCount = null;
+  }
+
+  async function handleBuyCheckout(): Promise<void> {
+    if (!wallet || !drop || isBuying) return;
+    isBuying = true;
+    buyError = null;
+    buyModalDone = false;
+    buyDoneLines = [];
+    buyProgress = [];
+    buyModalStatus = "Reserving edition(s) atomically…";
+    buyActiveStep = "reserve";
+    buyFailedStage = null;
+    buyCurrentSerial = null;
+    buyConfirmedSerials = [];
+    buyPlannedSerials = [...selectedSerials];
+    buySnapshotRows = [...buyModalLiveRows];
+    buySnapshotCount = checkoutQuantity;
     statusBanner = null;
     let reservation: ReserveEditionsResponse | null = null;
     let completedCount = 0;
+    const confirmedSerials: number[] = [];
+    const confirmedLines: string[] = [];
 
     try {
       const reservePayload =
@@ -520,14 +799,18 @@
       buyProgress = ["Reserving edition(s) atomically…"];
       reservation = await reserveDropEditions(collectionId, reservePayload);
       activeReservation = reservation;
+      buyPlannedSerials = [...reservation.serials];
       buyProgress = [
         ...buyProgress,
         `Reserved #${reservation.serials.join(", #")} (expires ${new Date(reservation.expiresAt).toLocaleTimeString()}).`,
       ];
 
+      buyActiveStep = "edition";
       for (const serial of reservation.serials) {
+        buyCurrentSerial = serial;
         const edition = detail?.editions.find((e) => e.serial === serial);
         const askMicronoid = edition?.askMicronoid ?? reservation.cost.askMicronoid;
+        buyModalStatus = `Proving buy_nft for Edition #${serial} in Web Worker…`;
         buyProgress = [...buyProgress, `Proving buy_nft for Edition #${serial} in Web Worker…`];
         const { txid, receiptHex } = await submitNativeIntentWithRetry({
           request: {
@@ -540,6 +823,7 @@
           label: `Buy #${serial}`,
         });
 
+        buyModalStatus = `Confirming Edition #${serial} on Launchpad…`;
         await confirmDropPurchase(collectionId, {
           buyerAddress: wallet.address,
           serial,
@@ -549,20 +833,44 @@
           priceMicronoid: askMicronoid,
         });
         completedCount += 1;
+        confirmedSerials.push(serial);
+        buyConfirmedSerials = [...confirmedSerials];
+        confirmedLines.push(`Edition #${serial} · tx ${txid}`);
         buyProgress = [...buyProgress, `Confirmed Edition #${serial} (tx ${txid.slice(0, 12)}…).`];
       }
 
       selectedSerials = [];
       activeReservation = null;
+      buyActiveStep = "done";
+      buyCurrentSerial = null;
+      buyModalStatus = null;
+      buyDoneTitle =
+        completedCount === 1
+          ? "Purchase confirmed!"
+          : `Purchased ${completedCount} editions!`;
+      buyDoneLines = confirmedLines;
+      buyModalDone = true;
       statusBanner = {
         tone: "ok",
         text: `Purchased ${completedCount} edition${completedCount === 1 ? "" : "s"} successfully.`,
       };
       await loadDetail(wallet.address);
+      void walletStore.refreshBalance();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "Purchase failed.";
+      buyActiveStep = "error";
+      buyFailedStage = reservation ? "edition" : "reserve";
+      buyModalStatus = null;
+      buyError =
+        reservation && completedCount > 0
+          ? `Confirmed ${completedCount} of ${reservation.serials.length} edition(s), then stopped: ${msg}`
+          : msg;
       buyProgress = [...buyProgress, `Stopped: ${msg}`];
       statusBanner = { tone: "err", text: msg };
+      if (confirmedSerials.length > 0 && selectedSerials.length > 0) {
+        const boughtSet = new Set(confirmedSerials);
+        selectedSerials = selectedSerials.filter((s) => !boughtSet.has(s));
+      }
       if (reservation && completedCount < reservation.serials.length) {
         try {
           await releaseDropReservation(collectionId, reservation.reservationId, wallet.address);
@@ -573,6 +881,9 @@
         activeReservation = null;
       }
       await loadDetail(wallet.address);
+      if (completedCount > 0) {
+        void walletStore.refreshBalance();
+      }
     } finally {
       isBuying = false;
     }
@@ -895,6 +1206,17 @@
     creatorToken = getCreatorToken(id);
     if (creatorToken) {
       managerOpen = true;
+    }
+  });
+
+  $effect(() => {
+    if (!wallet && buyModalOpen && !isBuying && !buyModalDone) {
+      buyModalOpen = false;
+      buyError = null;
+      buyModalStatus = null;
+      buyActiveStep = "idle";
+      buySnapshotRows = null;
+      buySnapshotCount = null;
     }
   });
 
@@ -1275,7 +1597,7 @@
               maxBuyClamp.maxAllowed === 0 ||
               (livePhase !== "live" && livePhase !== "allowlist") ||
               (eligibility !== null && !eligibility.canBuyNow)}
-            onclick={() => void handleBuyCheckout()}
+            onclick={handleOpenBuyModal}
           >
             {isBuying
               ? "Purchasing…"
@@ -1749,6 +2071,30 @@
       {/if}
     </section>
   {/if}
+
+  <TxApprovalModal
+    open={buyModalOpen}
+    badge="Review Purchase"
+    title="Confirm Drop Purchase"
+    rows={buyModalRows}
+    steps={buyModalSteps}
+    note={buyModalNote}
+    confirmLabel={buyModalConfirmLabel}
+    cancelLabel="Cancel"
+    busy={isBuying}
+    statusText={buyModalStatus}
+    progressLines={buyProgress}
+    error={buyError}
+    errorActionLabel="Retry"
+    done={buyModalDone}
+    doneTitle={buyDoneTitle}
+    doneLines={buyDoneLines}
+    testId="drop-buy-approval-modal"
+    confirmTestId="drop-buy-approve-confirm-btn"
+    cancelTestId="drop-buy-approve-cancel-btn"
+    onConfirm={() => void handleBuyCheckout()}
+    onCancel={handleCloseBuyModal}
+  />
 </div>
 
 <style>

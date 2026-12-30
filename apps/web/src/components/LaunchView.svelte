@@ -54,6 +54,20 @@
   import { getProverClient } from "../lib/prover";
   import { walletStore } from "../lib/wallet";
   import { bytesToBase64 } from "../lib/studio";
+  import TxApprovalModal from "./TxApprovalModal.svelte";
+
+  type ApprovalRow = {
+    label: string;
+    value: string;
+    mono?: boolean;
+    emphasis?: boolean;
+    title?: string;
+  };
+  type ApprovalStep = {
+    label: string;
+    detail?: string;
+    state?: "pending" | "active" | "done" | "error";
+  };
 
   interface Props {
     assetPack: GeneratedAssetPack | null;
@@ -164,6 +178,12 @@
   let launchError = $state<string | null>(null);
   let backupNotice = $state<string | null>(null);
   let copiedKey = $state<string | null>(null);
+
+  // Explicit transaction approval modal state
+  let launchModalOpen = $state(false);
+  let launchModalResume = $state(false);
+  let launchModalDone = $state(false);
+  let launchModalError = $state<string | null>(null);
 
   let collectionMetadataHash = $derived.by(() => {
     if (!assetPack) return null;
@@ -937,6 +957,324 @@
     }
   }
 
+  let launchModalConfirmLabel = $derived(
+    launchModalResume ? "Prove & Resume" : "Prove & Launch",
+  );
+
+  let launchModalRows = $derived.by<ApprovalRow[]>(() => {
+    if (!assetPack) return [];
+    const rows: ApprovalRow[] = [
+      {
+        label: "Collection",
+        value: assetPack.summary.collection.name,
+      },
+      {
+        label: "Supply",
+        value: `${assetPack.editions.length} edition${assetPack.editions.length === 1 ? "" : "s"}`,
+        mono: true,
+      },
+    ];
+
+    if (wallet) {
+      rows.push({
+        label: "Creator wallet",
+        value: walletStore.shortAddress || shortHex(wallet.address, 8, 6),
+        mono: true,
+        title: wallet.address,
+      });
+    }
+
+    if (walletStore.balanceLoading) {
+      rows.push({
+        label: "Spendable balance",
+        value: "Loading…",
+        mono: true,
+      });
+    } else if (walletStore.lastRefreshedAt !== null || walletStore.spendableBalanceMicronoid > 0n) {
+      rows.push({
+        label: "Spendable balance",
+        value: `${walletStore.spendableBalanceFormatted} NOID`,
+        mono: true,
+      });
+    }
+
+    if (launchModalResume && capturedCollectionId) {
+      rows.push({
+        label: "Collection ID",
+        value: shortHex(capturedCollectionId, 10, 6),
+        mono: true,
+        title: capturedCollectionId,
+      });
+    }
+
+    rows.push({
+      label: "Network fee",
+      value: "Paid on-chain (calculated on prove)",
+    });
+
+    return rows;
+  });
+
+  function mapQueueStepState(status: QueueStep["status"]): "pending" | "active" | "done" | "error" {
+    if (status === "confirmed") return "done";
+    if (status === "failed") return "error";
+    if (status === "pending") return "pending";
+    return "active";
+  }
+
+  function formatQueueStepDetail(step: QueueStep): string {
+    if (step.status === "confirmed") {
+      const parts = ["Confirmed"];
+      if (step.provingMs !== undefined) parts.push(`${Math.round(step.provingMs)} ms prove`);
+      if (step.txid) parts.push(shortHex(step.txid, 8, 6));
+      return parts.join(" · ");
+    }
+    if (step.status === "failed") {
+      return step.error ? step.error : "Failed";
+    }
+    if (step.status === "retrying") {
+      return `Retrying tip (${step.retries})`;
+    }
+    if (step.status === "preparing") return "Preparing…";
+    if (step.status === "proving") return "Proving in browser…";
+    if (step.status === "submitting") return "Broadcasting…";
+    if (step.status === "confirming") return "Waiting for confirmation…";
+    return "Pending";
+  }
+
+  let launchModalSteps = $derived.by<ApprovalStep[]>(() => {
+    if (!assetPack) return [];
+    const steps: ApprovalStep[] = [];
+    const totalSupply = assetPack.editions.length;
+    const useLiveSteps =
+      queueSteps.length > 0 &&
+      (launchModalResume || isLaunching || launchModalDone || launchModalError !== null);
+
+    if (useLiveSteps) {
+      for (const step of queueSteps) {
+        steps.push({
+          label: step.label,
+          detail: formatQueueStepDetail(step),
+          state: mapQueueStepState(step.status),
+        });
+      }
+    } else {
+      steps.push({
+        label: `Create collection "${assetPack.summary.collection.name}"`,
+        detail: `${totalSupply} max edition${totalSupply === 1 ? "" : "s"}`,
+        state: "pending",
+      });
+
+      const clampedBatch = Math.max(
+        1,
+        Math.min(NFT_BATCH_LIMIT, Math.floor(Number(batchSize) || NFT_BATCH_LIMIT)),
+      );
+      if (totalSupply > 0) {
+        const batchCount = Math.ceil(totalSupply / clampedBatch);
+        if (batchCount <= 6) {
+          let remaining = totalSupply;
+          for (let i = 1; i <= batchCount; i++) {
+            const count = Math.min(clampedBatch, remaining);
+            remaining -= count;
+            steps.push({
+              label: `Mint batch ${i} (${count} NFT${count === 1 ? "" : "s"})`,
+              detail: "mint_nfts",
+              state: "pending",
+            });
+          }
+        } else {
+          steps.push({
+            label: `Mint ${totalSupply} NFTs`,
+            detail: `${batchCount} batches of up to ${clampedBatch}`,
+            state: "pending",
+          });
+        }
+      }
+
+      if (listEnabled && !(dropsEnabled && dropsListingStrategy === "list_when_live")) {
+        const listCount = listSelection === "all" ? totalSupply : Math.min(1, totalSupply);
+        const priceSource = (dropsEnabled ? dropsPriceNoid : listPriceNoid).trim() || "—";
+        const expiryOffset = Math.max(1, Math.floor(Number(listExpiryOffset) || 20_000));
+        steps.push({
+          label: `List ${listCount} NFT${listCount === 1 ? "" : "s"}`,
+          detail: `${priceSource} NOID · expiry +${expiryOffset} blocks`,
+          state: "pending",
+        });
+      }
+    }
+
+    const mediaTotal = totalSupply + (assetPack.collectionManifestBytes ? 1 : 0);
+    if (useLiveSteps && publishQueue.length > 0) {
+      const hasPublishing = publishQueue.some((p) => p.status === "publishing");
+      const failedCount = publishQueue.filter((p) => p.status === "failed").length;
+      const allPublished = publishQueue.every((p) => p.status === "published");
+      steps.push({
+        label: "Publish manifests & PNGs",
+        detail:
+          failedCount > 0
+            ? `${publishedCount} / ${publishQueue.length} published · ${failedCount} failed`
+            : `${publishedCount} / ${publishQueue.length} published`,
+        state: hasPublishing ? "active" : failedCount > 0 ? "error" : allPublished ? "done" : "pending",
+      });
+    } else {
+      steps.push({
+        label: `Publish ${mediaTotal} manifest${mediaTotal === 1 ? "" : "s"} & PNG${mediaTotal === 1 ? "" : "s"}`,
+        detail: "parano1d-media",
+        state: "pending",
+      });
+    }
+
+    if (dropsEnabled) {
+      const priceLabel =
+        dropsParsedPriceMicronoid !== null
+          ? formatDropPriceLabel(dropsParsedPriceMicronoid)
+          : dropsPriceNoid.trim() === "0" || dropsPriceNoid.trim() === "0.0"
+            ? "Free (0 NOID)"
+            : `${dropsPriceNoid.trim() || "—"} NOID`;
+      const modeLabel =
+        dropsListingStrategy === "list_now" ? "list_now" : "list_when_live";
+      const planParts = [modeLabel, priceLabel];
+      if (dropsAllowlistEnabled) planParts.push("allowlist");
+
+      const dropState: ApprovalStep["state"] =
+        useLiveSteps && dropsPublishState === "published"
+          ? "done"
+          : useLiveSteps && dropsPublishState === "publishing"
+            ? "active"
+            : useLiveSteps && dropsPublishState === "failed"
+              ? "error"
+              : "pending";
+      const dropDetail =
+        dropState === "done"
+          ? "Published to Launchpad Drops"
+          : dropState === "active"
+            ? "Registering drop…"
+            : dropState === "error"
+              ? dropsPublishError ?? "Publish failed"
+              : planParts.join(" · ");
+
+      steps.push({
+        label: "Publish to Launchpad Drops",
+        detail: dropDetail,
+        state: dropState,
+      });
+    }
+
+    return steps;
+  });
+
+  let launchModalStatusText = $derived.by<string | null>(() => {
+    if (!isLaunching) return null;
+    if (dropsPublishState === "publishing") {
+      return "Registering collection on Launchpad Drops…";
+    }
+    const active = queueSteps.find(
+      (s) => s.status !== "pending" && s.status !== "confirmed" && s.status !== "failed",
+    );
+    if (active) {
+      const verb =
+        active.status === "preparing"
+          ? "Preparing"
+          : active.status === "proving"
+            ? "Proving"
+            : active.status === "submitting"
+              ? "Broadcasting"
+              : active.status === "confirming"
+                ? "Confirming"
+                : "Retrying";
+      return `${verb}: ${active.label}…`;
+    }
+    const publishing = publishQueue.find((p) => p.status === "publishing");
+    if (publishing) {
+      return `Publishing media (${publishedCount} / ${publishQueue.length})…`;
+    }
+    return "Proving & launching collection…";
+  });
+
+  let launchModalProgressLines = $derived.by<string[]>(() => {
+    if (!isLaunching && !launchModalError) return [];
+    const lines: string[] = [];
+    const confirmedSteps = queueSteps.filter((s) => s.status === "confirmed").length;
+    if (queueSteps.length > 0) {
+      lines.push(`On-chain steps confirmed: ${confirmedSteps} / ${queueSteps.length}`);
+    }
+    const active = queueSteps.find(
+      (s) => s.status !== "pending" && s.status !== "confirmed" && s.status !== "failed",
+    );
+    if (active) {
+      lines.push(
+        `${active.label} (${active.status}${active.retries > 0 ? `, retry ×${active.retries}` : ""})`,
+      );
+    }
+    if (capturedCollectionId) {
+      lines.push(`Collection ID: ${shortHex(capturedCollectionId, 10, 6)}`);
+    }
+    if (publishQueue.length > 0) {
+      lines.push(`Media published: ${publishedCount} / ${publishQueue.length}`);
+    }
+    if (dropsEnabled && dropsPublishState !== "idle") {
+      lines.push(`Drops status: ${dropsPublishState}`);
+    }
+    return lines;
+  });
+
+  let launchModalDoneLines = $derived.by<string[]>(() => {
+    if (!launchModalDone) return [];
+    const lines: string[] = [];
+    if (capturedCollectionId) {
+      lines.push(`Collection ID: ${shortHex(capturedCollectionId, 12, 8)}`);
+    }
+    const confirmedCount = queueSteps.filter((s) => s.status === "confirmed").length;
+    lines.push(`Confirmed transactions: ${confirmedCount}`);
+    if (publishQueue.length > 0) {
+      lines.push(`Media published: ${publishedCount} / ${publishQueue.length}`);
+    }
+    if (dropsEnabled) {
+      if (dropsPublishState === "published") {
+        lines.push("Drops: Published to Launchpad Drops");
+      } else if (dropsPublishState === "failed") {
+        lines.push("Drops: Publish failed — retry in the handoff card");
+      } else {
+        lines.push(`Drops: ${dropsPublishState}`);
+      }
+    }
+    return lines;
+  });
+
+  function openLaunchModal(resume: boolean): void {
+    if (!assetPack || !wallet || isLaunching) return;
+    if (resume && !hasResumableSteps) return;
+    launchModalResume = resume;
+    launchModalDone = false;
+    launchModalError = null;
+    launchModalOpen = true;
+  }
+
+  function handleCancelLaunchModal(): void {
+    if (isLaunching) return;
+    launchModalOpen = false;
+    launchModalDone = false;
+    launchModalError = null;
+  }
+
+  async function handleConfirmLaunch(): Promise<void> {
+    if (isLaunching) return;
+    if (!assetPack || !wallet) {
+      launchModalError = !wallet ? "Unlock your wallet first." : "Load an asset pack first.";
+      return;
+    }
+    const shouldResume = launchModalResume || (launchModalError !== null && hasResumableSteps);
+    launchModalError = null;
+    launchModalDone = false;
+    await executeQueue(shouldResume);
+    if (launchError) {
+      launchModalError = launchError;
+      launchModalDone = false;
+    } else if (launchComplete) {
+      launchModalDone = true;
+    }
+  }
+
   async function handleRetryPendingPublishes(): Promise<void> {
     if (publishQueue.length === 0) return;
     isRetryingPublishes = true;
@@ -1664,7 +2002,7 @@
         class="btn btn-primary"
         data-testid="launch-start-btn"
         disabled={!assetPack || !wallet || isLaunching}
-        onclick={() => void executeQueue(false)}
+        onclick={() => openLaunchModal(false)}
       >
         {isLaunching ? "Launching…" : "Launch Collection"}
       </button>
@@ -1675,7 +2013,7 @@
           class="btn btn-ghost"
           data-testid="launch-resume-btn"
           disabled={!assetPack || !wallet || isLaunching}
-          onclick={() => void executeQueue(true)}
+          onclick={() => openLaunchModal(true)}
         >
           Resume Queue
         </button>
@@ -1951,6 +2289,29 @@
       {/if}
     </section>
   {/if}
+
+  <TxApprovalModal
+    open={launchModalOpen}
+    badge="Review Launch"
+    title="Confirm Collection Launch"
+    rows={launchModalRows}
+    steps={launchModalSteps}
+    note="Your wallet secret stays in browser memory. Keep this tab open until proving and publishing finish."
+    confirmLabel={launchModalConfirmLabel}
+    busy={isLaunching}
+    statusText={launchModalStatusText}
+    progressLines={launchModalProgressLines}
+    error={launchModalError}
+    errorActionLabel="Retry"
+    done={launchModalDone}
+    doneTitle="Collection launched!"
+    doneLines={launchModalDoneLines}
+    testId="launch-approval-modal"
+    confirmTestId="launch-approve-confirm-btn"
+    cancelTestId="launch-approve-cancel-btn"
+    onConfirm={handleConfirmLaunch}
+    onCancel={handleCancelLaunchModal}
+  />
 </div>
 
 <style>

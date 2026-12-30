@@ -12,6 +12,7 @@ import { startE2eRpcStub, type E2eRpcStub } from "./rpc-stub.js";
 import { startE2eAppServer, type E2eAppServer } from "./static-server.js";
 
 const BRAIN_DIR = "/tmp/pylon-sunny-ui";
+const ARTIFACT_DIR = "/home/michael/.gemini/antigravity/brain/4355f578-12cb-4e3f-b459-eb023f93bdf3";
 const STUB_PYLON_API_KEY = "pyl_sk_e2e_drops_secret_never_leak";
 const CREATOR_TOKEN = "pyl_ct_e2e_creator_manage_token_0123456789";
 
@@ -31,6 +32,7 @@ test.describe("Pylon Drops Launchpad E2E (Supabase-backed API via MemoryDropsSto
 
   test.beforeAll(async () => {
     mkdirSync(BRAIN_DIR, { recursive: true });
+    mkdirSync(ARTIFACT_DIR, { recursive: true });
     rpcStub = await startE2eRpcStub({
       apiKey: STUB_PYLON_API_KEY,
       skipTipChangedInjection: true,
@@ -289,6 +291,10 @@ test.describe("Pylon Drops Launchpad E2E (Supabase-backed API via MemoryDropsSto
     page.on("console", (msg) => {
       if (msg.type() === "error") consoleErrors.push(msg.text());
     });
+    // Stub external Google Fonts so offline/slow egress does not stall loads or emit net::ERR_TIMED_OUT.
+    await page.route(/https:\/\/fonts\.(googleapis|gstatic)\.com\//, (route) =>
+      route.fulfill({ status: 200, contentType: "text/css", body: "" }),
+    );
 
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.goto(`${appServer.baseUrl}/#/drops`, { waitUntil: "networkidle" });
@@ -412,7 +418,73 @@ test.describe("Pylon Drops Launchpad E2E (Supabase-backed API via MemoryDropsSto
 
     await page.getByTestId("drop-buy-quantity").fill("1");
     await expect(page.getByTestId("drop-checkout-total")).toContainText("0.100001");
+
+    const submitCountBeforeBuy = rpcStub.requests.filter(
+      (r) => r.method === "paranoid_submitTxIntent",
+    ).length;
+
+    // Clicking Buy opens the explicit approval modal with real drop/wallet/price info.
     await page.getByTestId("drop-buy-submit-btn").click();
+    const buyModal = page.getByTestId("drop-buy-approval-modal");
+    await expect(buyModal).toBeVisible();
+    await expect(buyModal).toContainText("Confirm Drop Purchase");
+    await expect(buyModal).toContainText("Web-Slingers Drop");
+    await expect(buyModal).toContainText("1 NFT");
+    await expect(buyModal.locator(`[title="${rpcStub.fixtureAddress}"]`)).toBeVisible();
+    await expect(buyModal).toContainText("0.100001 NOID");
+    await expect(buyModal).toContainText("Paid on-chain (calculated on prove)");
+    await expect(page.getByTestId("drop-buy-approve-confirm-btn")).toHaveText(/Prove & Buy/);
+
+    // Zero horizontal overflow at 1280x800 and 390x844 while Drop Buy modal is open.
+    for (const vp of [
+      { width: 1280, height: 800 },
+      { width: 390, height: 844 },
+    ]) {
+      await page.setViewportSize(vp);
+      await page.waitForTimeout(100);
+      const overflow = await page.evaluate(() => ({
+        scrollWidth: document.documentElement.scrollWidth,
+        innerWidth: window.innerWidth,
+      }));
+      expect(
+        overflow.scrollWidth,
+        `Drop Buy modal horizontal overflow at ${vp.width}x${vp.height}`,
+      ).toBeLessThanOrEqual(overflow.innerWidth + 1);
+    }
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.waitForTimeout(100);
+    await page.screenshot({ path: path.join(ARTIFACT_DIR, "drop-buy-modal-desktop.png") });
+
+    // Cancel closes the modal WITHOUT broadcasting any tx.
+    await page.getByTestId("drop-buy-approve-cancel-btn").click();
+    await expect(buyModal).toBeHidden();
+    expect(
+      rpcStub.requests.filter((r) => r.method === "paranoid_submitTxIntent").length,
+    ).toBe(submitCountBeforeBuy);
+
+    // Escape closes the idle modal WITHOUT broadcasting any tx.
+    await page.getByTestId("drop-buy-submit-btn").click();
+    await expect(buyModal).toBeVisible();
+    await page.keyboard.press("Escape");
+    await expect(buyModal).toBeHidden();
+    expect(
+      rpcStub.requests.filter((r) => r.method === "paranoid_submitTxIntent").length,
+    ).toBe(submitCountBeforeBuy);
+
+    // Reopen and confirm via Prove & Buy; modal locks while proving and shows Done on completion.
+    await page.getByTestId("drop-buy-submit-btn").click();
+    await expect(buyModal).toBeVisible();
+    await page.getByTestId("drop-buy-approve-confirm-btn").click();
+    await expect(buyModal).toHaveAttribute("aria-busy", "true", { timeout: 5_000 });
+    await expect(page.getByTestId("drop-buy-approve-cancel-btn")).toBeDisabled();
+    await expect(page.getByTestId("drop-buy-approve-confirm-btn")).toBeDisabled();
+    await page.keyboard.press("Escape");
+    await expect(buyModal).toBeVisible();
+
+    await expect(buyModal).toContainText("Purchase confirmed!", { timeout: 90_000 });
+    await expect(buyModal).toContainText(/Edition #2 · tx [0-9a-f]{64}/);
+    await page.getByTestId("drop-buy-approve-cancel-btn").click();
+    await expect(buyModal).toBeHidden();
 
     // Wait for progress bar to advance from 1 / 4 -> 2 / 4 after real confirmation & confirm-purchase
     await expect(page.getByTestId("drop-detail-progress-text")).toContainText("2 / 4", {

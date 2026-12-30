@@ -138,6 +138,7 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
   test("Stage 1 -> Stage 2 -> Stage 3 (+ auto-publish) -> Stage 4 (scoped Drops) -> Stage 5 (multi-buy, caps, Creator Manager) + keyboard nav + responsive", async ({
     page,
   }) => {
+    test.setTimeout(300_000);
     mkdirSync(SCREENSHOT_DIR, { recursive: true });
     const rpcStub: E2eRpcStub = await startE2eRpcStub({ apiKey: STUB_PYLON_API_KEY });
     // Seed an UNRELATED collection on-chain to verify Drops directory NEVER leaks it!
@@ -189,6 +190,10 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
     });
 
     try {
+      // Stub external Google Fonts so offline/slow egress does not stall loads or emit net::ERR_TIMED_OUT.
+      await page.route(/https:\/\/fonts\.(googleapis|gstatic)\.com\//, (route) =>
+        route.fulfill({ status: 200, contentType: "text/css", body: "" }),
+      );
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.goto(appServer.baseUrl, { waitUntil: "networkidle" });
 
@@ -442,10 +447,19 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
       await page.getByTestId("launch-drops-allowlist-enabled").uncheck();
       await expect(page.getByTestId("launch-list-now-warning")).toHaveCount(0);
 
-      // Validation check 1: 0 price rejected
+      // Validation check 1: 0 price rejected inside modal without broadcasting
+      const submitCountBeforeValidation = rpcStub.requests.filter(
+        (r) => r.method === "paranoid_submitTxIntent",
+      ).length;
+      const launchModal = page.getByTestId("launch-approval-modal");
+
       await page.getByTestId("launch-drops-price").fill("0");
       await page.getByTestId("launch-start-btn").click();
-      await expect(page.getByRole("alert").first()).toContainText("0.000001");
+      await expect(launchModal).toBeVisible();
+      await page.getByTestId("launch-approve-confirm-btn").click();
+      await expect(launchModal.getByRole("alert")).toContainText("0.000001");
+      await page.getByTestId("launch-approve-cancel-btn").click();
+      await expect(launchModal).toBeHidden();
 
       // Validation check 2: bad allowlist CSV rejected
       await page.getByTestId("launch-drops-free-mint-btn").click();
@@ -454,14 +468,22 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
       await page.getByTestId("launch-drops-allowlist-enabled").check();
       await page.getByTestId("launch-drops-allowlist-text").fill("bad-address-line");
       await page.getByTestId("launch-start-btn").click();
-      await expect(page.getByRole("alert").first()).toContainText(/allowlist/i);
+      await expect(launchModal).toBeVisible();
+      await page.getByTestId("launch-approve-confirm-btn").click();
+      await expect(launchModal.getByRole("alert")).toContainText(/allowlist/i);
+      await page.getByTestId("launch-approve-cancel-btn").click();
+      await expect(launchModal).toBeHidden();
       await page.getByTestId("launch-drops-allowlist-enabled").uncheck();
 
       // Validation check 3: endAt <= startAt rejected
       await page.getByTestId("launch-drops-start-at").fill("2030-01-02T12:00");
       await page.getByTestId("launch-drops-end-at").fill("2030-01-01T12:00");
       await page.getByTestId("launch-start-btn").click();
-      await expect(page.getByRole("alert").first()).toContainText(/after|end/i);
+      await expect(launchModal).toBeVisible();
+      await page.getByTestId("launch-approve-confirm-btn").click();
+      await expect(launchModal.getByRole("alert")).toContainText(/after|end/i);
+      await page.getByTestId("launch-approve-cancel-btn").click();
+      await expect(launchModal).toBeHidden();
       await page.getByTestId("launch-drops-start-at").fill("");
       await page.getByTestId("launch-drops-end-at").fill("");
 
@@ -471,14 +493,26 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
       await page.getByTestId("launch-drops-start-at").fill("2030-01-01T12:00");
       await page.getByTestId("launch-drops-allowlist-start-at").fill("2030-01-02T12:00");
       await page.getByTestId("launch-start-btn").click();
-      await expect(page.getByRole("alert").first()).toContainText(/before|allowlist/i);
+      await expect(launchModal).toBeVisible();
+      await page.getByTestId("launch-approve-confirm-btn").click();
+      await expect(launchModal.getByRole("alert")).toContainText(/before|allowlist/i);
+      await page.getByTestId("launch-approve-cancel-btn").click();
+      await expect(launchModal).toBeHidden();
       await page.getByTestId("launch-drops-allowlist-enabled").uncheck();
       await page.getByTestId("launch-drops-start-at").fill("");
 
       // Validation check 5: maxPerTx > 128 rejected
       await page.getByTestId("launch-drops-max-per-tx").fill("200");
       await page.getByTestId("launch-start-btn").click();
-      await expect(page.getByRole("alert").first()).toContainText("128");
+      await expect(launchModal).toBeVisible();
+      await page.getByTestId("launch-approve-confirm-btn").click();
+      await expect(launchModal.getByRole("alert")).toContainText("128");
+      await page.getByTestId("launch-approve-cancel-btn").click();
+      await expect(launchModal).toBeHidden();
+
+      expect(
+        rpcStub.requests.filter((r) => r.method === "paranoid_submitTxIntent").length,
+      ).toBe(submitCountBeforeValidation);
 
       // Configure valid Live Free Mint drop (max 2 / wallet, max 2 / tx, list_now)
       await page.getByTestId("launch-drops-max-per-address").fill("2");
@@ -486,6 +520,14 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
       await page.getByTestId("launch-drops-listing-strategy").selectOption("list_now");
 
       await page.getByTestId("launch-start-btn").click();
+      await expect(launchModal).toBeVisible();
+      await expect(launchModal).toContainText("QA Heroes");
+      await expect(launchModal).toContainText("4 editions");
+      await expect(page.getByTestId("launch-approve-confirm-btn")).toHaveText(/Prove & Launch/);
+      await page.getByTestId("launch-approve-confirm-btn").click();
+      await expect(launchModal).toContainText("Collection launched!", { timeout: 150_000 });
+      await page.getByTestId("launch-approve-cancel-btn").click();
+      await expect(launchModal).toBeHidden();
 
       // Wait for full queue + media 503 retry + auto-register drop!
       await expect(page.getByTestId("launch-view-drop-link")).toBeVisible({ timeout: 150_000 });
@@ -543,7 +585,30 @@ test.describe("Exhaustive Cross-Stage Chrome QA", () => {
 
       await page.getByTestId("drop-buy-quantity").fill("2");
       await expect(page.getByTestId("drop-checkout-total")).toContainText("0.200002");
+
+      const submitCountBeforeBuy = rpcStub.requests.filter(
+        (r) => r.method === "paranoid_submitTxIntent",
+      ).length;
+      const buyModal = page.getByTestId("drop-buy-approval-modal");
       await page.getByTestId("drop-buy-submit-btn").click();
+      await expect(buyModal).toBeVisible();
+      await expect(buyModal).toContainText("QA Heroes");
+      await expect(buyModal).toContainText("2 NFTs");
+      await expect(buyModal).toContainText("0.200002 NOID");
+      await expect(page.getByTestId("drop-buy-approve-confirm-btn")).toHaveText(/Prove & Buy \(2\)/);
+      await page.getByTestId("drop-buy-approve-cancel-btn").click();
+      await expect(buyModal).toBeHidden();
+      expect(
+        rpcStub.requests.filter((r) => r.method === "paranoid_submitTxIntent").length,
+      ).toBe(submitCountBeforeBuy);
+
+      await page.getByTestId("drop-buy-submit-btn").click();
+      await expect(buyModal).toBeVisible();
+      await page.getByTestId("drop-buy-approve-confirm-btn").click();
+      await expect(buyModal).toContainText("Purchased 2 editions!", { timeout: 120_000 });
+      await page.getByTestId("drop-buy-approve-cancel-btn").click();
+      await expect(buyModal).toBeHidden();
+
       await expect(page.getByTestId("drop-detail-progress-text")).toContainText("2 / 4", {
         timeout: 120_000,
       });
