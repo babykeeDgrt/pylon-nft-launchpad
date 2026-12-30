@@ -1,0 +1,262 @@
+:root {
+  color-scheme: dark;
+
+  /* Core obsidian & graphite surfaces */
+  --bg: #0b0d10;
+  --surface: #11151b;
+  --surface-elevated: #171c24;
+  --surface-hover: #1d242e;
+  --surface-inset: #0e1217;
+
+  /* Hairline borders */
+  --border: #242b36;
+  --border-strong: #343f4f;
+
+  /* High-contrast foregrounds */
+  --text: #edf1f7;
+  --text-muted: #98a2b3;
+  --text-subtle: #7c8697;
+
+  /* Warm-amber Pylon signal accent */
+  --accent: #f59e0b;
+  --accent-strong: #fbbf24;
+  --accent-dim: rgba(245, 158, 11, 0.12);
+  --accent-border: rgba(245, 158, 11, 0.36);
+  --accent-ink: #0b0d10;
+
+  /* Status semantics */
+  --ok: #22c55e;
+  --ok-dim: rgba(34, 197, 94, 0.12);
+  --ok-border: rgba(34, 197, 94, 0.32);
+
+  --warn: #f59e0b;
+  --warn-dim: rgba(245, 158, 11, 0.12);
+  --warn-border: rgba(245, 158, 11, 0.32);
+
+  --err: #ef4444;
+  --err-dim: rgba(239, 68, 68, 0.12);
+  --err-border: rgba(239, 68, 68, 0.34);
+
+  --info: #38bdf8;
+  --info-dim: rgba(56, 189, 248, 0.12);
+  --info-border: rgba(56, 189, 248, 0.32);
+
+  /* Typography stacks (no external font CDN requests) */
+  --font-sans: "Inter", "Space Grotesk", ui-sans-serif, system-ui, -apple-system,
+    BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono", "Berkeley Mono", ui-monospace, SFMono-Regular,
+    Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+
+  /* Radii & elevation */
+  --radius-sm: 6px;
+  --radius-md: 10px;
+  --radius-lg: 14px;
+  --radius-pill: 999px;
+
+  /* Native control theming */
+  accent-color: var(--accent);
+  scrollbar-color: #343f4f #11151b;
+}
+
+@supports not (scrollbar-color: auto) {
+  *::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  *::-webkit-scrollbar-track {
+    background: #11151b;
+  }
+
+  *::-webkit-scrollbar-thumb {
+    background: #343f4f;
+    border-radius: 999px;
+    border: 2px solid #11151b;
+  }
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  min-height: 100%;
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: var(--font-sans);
+  font-size: 15px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+body {
+  background-image:
+    radial-gradient(64rem 34rem at 12% -10%, rgba(245, 158, 11, 0.08), transparent 60%),
+    radial-gradient(48rem 28rem at 92% -12%, rgba(56, 189, 248, 0.05), transparent 58%);
+  background-repeat: no-repeat;
+}
+
+::selection {
+  background: rgba(245, 158, 11, 0.28);
+  color: var(--text);
+}
+
+a {
+  color: var(--accent-strong);
+  text-decoration: none;
+}
+
+a:hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mono {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+  border: 0;
+}
+
+/* Shared button primitives */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.45rem;
+  min-height: 2.25rem;
+  padding: 0 0.9rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
+  color: var(--text);
+  font-size: 0.875rem;
+  font-weight: 500;
+  letter-spacing: -0.005em;
+  cursor: pointer;
+  transition:
+    background-color 140ms ease,
+    border-color 140ms ease,
+    color 140ms ease;
+}
+
+.btn:hover:not(:disabled) {
+  background: var(--surface-hover);
+  border-color: #465469;
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.btn-primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-ink);
+  font-weight: 600;
+}
+
+.btn-primary:hover:not(:disabled) {
+  background: var(--accent-strong);
+  border-color: var(--accent-strong);
+}
+
+.btn-ghost {
+  background: transparent;
+  border-color: var(--border);
+  color: var(--text-muted);
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--surface-elevated);
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+/* Badge / pill primitives */
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0.22rem 0.6rem;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+  line-height: 1.25;
+  white-space: nowrap;
+}
+
+.pill-accent {
+  background: var(--accent-dim);
+  border-color: var(--accent-border);
+  color: var(--accent-strong);
+}
+
+.pill-ok {
+  background: var(--ok-dim);
+  border-color: var(--ok-border);
+  color: #4ade80;
+}
+
+.pill-warn {
+  background: var(--warn-dim);
+  border-color: var(--warn-border);
+  color: var(--accent-strong);
+}
+
+.pill-err {
+  background: var(--err-dim);
+  border-color: var(--err-border);
+  color: #f87171;
+}
+
+.status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  flex: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

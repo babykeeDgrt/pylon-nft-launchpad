@@ -1,0 +1,1910 @@
+<script lang="ts">
+  import { onDestroy, onMount } from "svelte";
+  import {
+    NFT_BATCH_LIMIT,
+    NOIDIUM_NFTS_URL,
+    PARANO1D_PROTOCOL_VERSION,
+    type ClassifiedRpcError,
+  } from "@pylon-launchpad/shared";
+  import {
+    callRpcOrThrow,
+    getMediaImageUrl,
+    getMediaMetadataUrl,
+    publishMedia,
+  } from "../lib/api";
+  import type { GeneratedAssetPack } from "../lib/generator";
+  import {
+    buildLaunchQueueSteps,
+    buildLocalBackupZip,
+    clearLaunchSession,
+    fetchChainStatus,
+    loadLatestLaunchSession,
+    parseNoidToMicronoid,
+    parseSecretHexToBytes,
+    retryPendingPublishes,
+    RpcClientError,
+    runLaunchQueue,
+    saveLaunchSession,
+    validateAddressIndexInput,
+    wipeBytes,
+    type ChainStatusInfo,
+    type LaunchSessionSnapshot,
+    type ListingOptions,
+    type MediaAssetBytes,
+    type MediaPublishRecord,
+    type QueueStep,
+    type SavedReceiptRecord,
+    type WalletCredentials,
+    type WalletMode,
+  } from "../lib/launch";
+  import { disposeProverWorker, getProverClient } from "../lib/prover";
+  import { bytesToBase64 } from "../lib/studio";
+
+  interface Props {
+    assetPack: GeneratedAssetPack | null;
+    onGoToGenerate: () => void;
+    onRestoreAssetPack?: (pack: GeneratedAssetPack) => void;
+  }
+
+  let { assetPack, onGoToGenerate, onRestoreAssetPack }: Props = $props();
+
+  // Save-first IndexedDB persistence state
+  let savedSessionAvailable = $state<LaunchSessionSnapshot | null>(null);
+  let activeSessionId = $state(`session-${Date.now()}`);
+  let lastSavedAt = $state<string | null>(null);
+  let persistenceError = $state<string | null>(null);
+  let restoredAssetsByHash = $state<Record<string, MediaAssetBytes>>({});
+
+  // Non-custodial wallet state (in-memory only; wiped on lock/destroy)
+  let walletMode = $state<WalletMode>("master");
+  let addressIndexInput = $state(0);
+  let rawSecretHex = $state("");
+  let wallet = $state<WalletCredentials | null>(null);
+  let walletBusy = $state(false);
+  let walletError = $state<string | null>(null);
+  let walletNotice = $state<string | null>(null);
+
+  // Live chain status state
+  let chainStatus = $state<ChainStatusInfo | null>(null);
+  let chainLoading = $state(false);
+  let rpcErrorInfo = $state<{
+    kind: string;
+    label: string;
+    httpStatus: number;
+    code: number | null;
+    message: string;
+  } | null>(null);
+
+  // Launch queue settings & live progress
+  let batchSize = $state(NFT_BATCH_LIMIT);
+  let listEnabled = $state(false);
+  let listPriceNoid = $state("1.0");
+  let listExpiryOffset = $state(20_000);
+  let listSelection = $state<"all" | "first">("first");
+
+  let queueSteps = $state<QueueStep[]>([]);
+  let receipts = $state<SavedReceiptRecord[]>([]);
+  let publishQueue = $state<MediaPublishRecord[]>([]);
+  let capturedCollectionId = $state<string | null>(null);
+  let isLaunching = $state(false);
+  let isRetryingPublishes = $state(false);
+  let launchError = $state<string | null>(null);
+  let backupNotice = $state<string | null>(null);
+  let copiedKey = $state<string | null>(null);
+
+  let collectionMetadataHash = $derived.by(() => {
+    if (!assetPack) return null;
+    return (
+      assetPack.collectionMetadataHash ??
+      assetPack.summary.collection.metadataHash ??
+      assetPack.editions[0]?.metadataHash ??
+      null
+    );
+  });
+
+  let mediaAssetsByHash = $derived.by<Record<string, MediaAssetBytes>>(() => {
+    const map: Record<string, MediaAssetBytes> = { ...restoredAssetsByHash };
+    if (assetPack) {
+      if (assetPack.collectionManifestBytes && collectionMetadataHash) {
+        map[collectionMetadataHash] = {
+          manifestBytes: assetPack.collectionManifestBytes,
+          imageBytes: assetPack.collectionImageBytes,
+          imageHash: assetPack.collectionManifest?.image?.hash,
+        };
+      }
+      for (const ed of assetPack.editions) {
+        map[ed.metadataHash] = {
+          manifestBytes: ed.manifestBytes,
+          imageBytes: ed.imageBytes,
+          imageHash: ed.imageHash,
+          editionId: ed.edition,
+        };
+      }
+    }
+    return map;
+  });
+
+  let receiptByTxid = $derived.by(() => {
+    const map = new Map<string, SavedReceiptRecord>();
+    for (const r of receipts) {
+      map.set(r.txid, r);
+    }
+    return map;
+  });
+
+  let publishedCount = $derived(
+    publishQueue.filter((item) => item.status === "published").length,
+  );
+  let pendingOrFailedPublishCount = $derived(
+    publishQueue.filter((item) => item.status === "pending" || item.status === "failed").length,
+  );
+  let publishedPreviewCards = $derived(
+    publishQueue
+      .filter((item) => item.status === "published" && Boolean(item.imageHash))
+      .map((item) => ({
+        item,
+        caption: formatPreviewCaption(item),
+      })),
+  );
+
+  let hasResumableSteps = $derived(
+    queueSteps.length > 0 &&
+      queueSteps.some((step) => step.status === "failed" || step.status === "pending"),
+  );
+
+  let launchComplete = $derived.by(() => {
+    if (queueSteps.length === 0) return false;
+    const createStep = queueSteps.find((s) => s.kind === "create_collection");
+    const mintSteps = queueSteps.filter((s) => s.kind === "mint_nfts");
+    return (
+      Boolean(createStep && createStep.status === "confirmed") &&
+      mintSteps.length > 0 &&
+      mintSteps.every((s) => s.status === "confirmed")
+    );
+  });
+
+  let confirmedTxids = $derived(
+    queueSteps
+      .filter((s) => Boolean(s.txid))
+      .map((s) => ({ label: s.label, kind: s.kind, txid: s.txid! })),
+  );
+
+  let persistenceCounts = $derived({
+    images: assetPack
+      ? assetPack.editions.length + (assetPack.collectionImageBytes ? 1 : 0)
+      : savedSessionAvailable
+        ? savedSessionAvailable.editions.length + (savedSessionAvailable.collectionImageBytes ? 1 : 0)
+        : 0,
+    manifests: assetPack
+      ? assetPack.editions.length + (assetPack.collectionManifestBytes ? 1 : 0)
+      : savedSessionAvailable
+        ? savedSessionAvailable.editions.length + (savedSessionAvailable.collectionManifestBytes ? 1 : 0)
+        : 0,
+    receipts: receipts.length,
+    pendingPublishes: pendingOrFailedPublishCount,
+  });
+
+  function classifyErrorBanner(err: unknown): {
+    kind: string;
+    label: string;
+    httpStatus: number;
+    code: number | null;
+    message: string;
+  } {
+    if (err instanceof RpcClientError) {
+      const c: ClassifiedRpcError = err.classified;
+      if (c.kind === "pylon_gateway") {
+        return {
+          kind: c.kind,
+          label: `Pylon Gateway Error (${c.pylonErrorKey ?? c.code})`,
+          httpStatus: c.httpStatus,
+          code: c.code,
+          message: c.message,
+        };
+      }
+      if (c.kind === "tip_changed") {
+        return {
+          kind: c.kind,
+          label: "Chain Tip Changed (-32041)",
+          httpStatus: c.httpStatus,
+          code: c.code,
+          message: c.message,
+        };
+      }
+      if (c.kind === "upstream_rpc") {
+        return {
+          kind: c.kind,
+          label: "Upstream noid_rpc Error (HTTP 200)",
+          httpStatus: c.httpStatus,
+          code: c.code,
+          message: c.message,
+        };
+      }
+      return {
+        kind: c.kind,
+        label: `HTTP Error (${c.httpStatus})`,
+        httpStatus: c.httpStatus,
+        code: c.code,
+        message: c.message,
+      };
+    }
+
+    return {
+      kind: "network",
+      label: "RPC Request Failed",
+      httpStatus: 0,
+      code: null,
+      message: err instanceof Error ? err.message : "Unable to reach /api/rpc",
+    };
+  }
+
+  function clearCurrentWallet(): void {
+    if (wallet) {
+      wipeBytes(wallet.secret);
+      wallet = null;
+    }
+  }
+
+  function buildSessionSnapshot(state: {
+    collectionId?: string;
+    steps: QueueStep[];
+    receipts: SavedReceiptRecord[];
+    publishQueue: MediaPublishRecord[];
+  }): LaunchSessionSnapshot {
+    const now = new Date().toISOString();
+    const editions = assetPack
+      ? assetPack.editions.map((ed) => ({
+          edition: ed.edition,
+          name: ed.name,
+          metadataHash: ed.metadataHash,
+          imageHash: ed.imageHash,
+          manifestBytes: new Uint8Array(ed.manifestBytes),
+          imageBytes: new Uint8Array(ed.imageBytes),
+        }))
+      : Object.entries(restoredAssetsByHash)
+          .filter(([, asset]) => asset.editionId !== undefined && asset.imageBytes && asset.imageHash)
+          .map(([metadataHash, asset]) => ({
+            edition: asset.editionId!,
+            name: `Edition #${asset.editionId!}`,
+            metadataHash,
+            imageHash: asset.imageHash!,
+            manifestBytes: new Uint8Array(asset.manifestBytes),
+            imageBytes: new Uint8Array(asset.imageBytes!),
+          }));
+
+    return {
+      id: activeSessionId,
+      collectionName:
+        assetPack?.summary.collection.name ??
+        savedSessionAvailable?.collectionName ??
+        "Untitled Collection",
+      ...(collectionMetadataHash ? { collectionMetadataHash } : {}),
+      ...(assetPack?.collectionManifestBytes
+        ? { collectionManifestBytes: new Uint8Array(assetPack.collectionManifestBytes) }
+        : {}),
+      ...(assetPack?.collectionImageBytes
+        ? { collectionImageBytes: new Uint8Array(assetPack.collectionImageBytes) }
+        : {}),
+      ...(state.collectionId ? { collectionId: state.collectionId } : {}),
+      editions,
+      steps: state.steps.map((s) => ({ ...s })),
+      receipts: state.receipts.map((r) => ({ ...r, metadataHashes: [...r.metadataHashes] })),
+      publishQueue: state.publishQueue.map((p) => ({ ...p })),
+      savedAt: lastSavedAt ?? now,
+      updatedAt: now,
+    };
+  }
+
+  async function persistSnapshot(state: {
+    collectionId?: string;
+    steps: QueueStep[];
+    receipts: SavedReceiptRecord[];
+    publishQueue: MediaPublishRecord[];
+  }): Promise<void> {
+    persistenceError = null;
+    try {
+      const snapshot = buildSessionSnapshot(state);
+      // Strictly never includes WalletCredentials or any secret field.
+      await saveLaunchSession(snapshot);
+      lastSavedAt = snapshot.updatedAt;
+      savedSessionAvailable = snapshot;
+    } catch (err: unknown) {
+      persistenceError =
+        err instanceof Error ? err.message : "Could not persist launch session to IndexedDB.";
+    }
+  }
+
+  async function handleResumeSavedSession(): Promise<void> {
+    const saved = savedSessionAvailable;
+    if (!saved) return;
+    persistenceError = null;
+    backupNotice = null;
+
+    activeSessionId = saved.id;
+    capturedCollectionId = saved.collectionId ?? null;
+    queueSteps = saved.steps.map((s) => ({ ...s }));
+    receipts = saved.receipts.map((r) => ({ ...r, metadataHashes: [...r.metadataHashes] }));
+    publishQueue = saved.publishQueue.map((p) => ({ ...p }));
+    lastSavedAt = saved.updatedAt || saved.savedAt;
+
+    const restoredMap: Record<string, MediaAssetBytes> = {};
+    if (saved.collectionManifestBytes && saved.collectionMetadataHash) {
+      restoredMap[saved.collectionMetadataHash] = {
+        manifestBytes: new Uint8Array(saved.collectionManifestBytes),
+        imageBytes: saved.collectionImageBytes
+          ? new Uint8Array(saved.collectionImageBytes)
+          : undefined,
+      };
+    }
+    for (const ed of saved.editions) {
+      restoredMap[ed.metadataHash] = {
+        manifestBytes: new Uint8Array(ed.manifestBytes),
+        imageBytes: new Uint8Array(ed.imageBytes),
+        imageHash: ed.imageHash,
+        editionId: ed.edition,
+      };
+    }
+    restoredAssetsByHash = restoredMap;
+
+    if (!assetPack && onRestoreAssetPack) {
+      const decoder = new TextDecoder();
+      const restoredEditions = saved.editions.map((ed) => {
+        const parsedManifest = JSON.parse(decoder.decode(ed.manifestBytes));
+        return {
+          edition: ed.edition,
+          name: ed.name,
+          imagePath: `images/${ed.edition}.png`,
+          manifestPath: `manifests/${ed.edition}.json`,
+          imageBytes: new Uint8Array(ed.imageBytes),
+          imageWidth: parsedManifest?.image?.width ?? 512,
+          imageHeight: parsedManifest?.image?.height ?? 512,
+          imageHash: ed.imageHash,
+          manifest: parsedManifest,
+          manifestBytes: new Uint8Array(ed.manifestBytes),
+          metadataHash: ed.metadataHash,
+          traitSelection: {},
+          dataUrl: `data:image/png;base64,${bytesToBase64(ed.imageBytes)}`,
+        };
+      });
+      const collectionManifest = saved.collectionManifestBytes
+        ? JSON.parse(decoder.decode(saved.collectionManifestBytes))
+        : undefined;
+      onRestoreAssetPack({
+        summary: {
+          format: "pylon-asset-pack",
+          version: 1,
+          protocolVersion: PARANO1D_PROTOCOL_VERSION,
+          collection: {
+            name: saved.collectionName,
+            supply: restoredEditions.length,
+            seed: "restored",
+            mode: "freehand",
+            width: restoredEditions[0]?.imageWidth ?? 512,
+            height: restoredEditions[0]?.imageHeight ?? 512,
+            ...(saved.collectionMetadataHash ? { metadataHash: saved.collectionMetadataHash } : {}),
+            ...(saved.collectionManifestBytes ? { manifestPath: "collection-manifest.json" } : {}),
+          },
+          editions: restoredEditions.map((ed) => ({
+            edition: ed.edition,
+            name: ed.name,
+            imagePath: ed.imagePath,
+            manifestPath: ed.manifestPath,
+            imageHash: ed.imageHash,
+            metadataHash: ed.metadataHash,
+            width: ed.imageWidth,
+            height: ed.imageHeight,
+            bytes: ed.imageBytes.byteLength,
+            attributes: ed.traitSelection,
+          })),
+          rarity: [],
+        },
+        collectionManifest,
+        collectionManifestBytes: saved.collectionManifestBytes
+          ? new Uint8Array(saved.collectionManifestBytes)
+          : undefined,
+        collectionMetadataHash: saved.collectionMetadataHash,
+        collectionImageBytes: saved.collectionImageBytes
+          ? new Uint8Array(saved.collectionImageBytes)
+          : undefined,
+        editions: restoredEditions,
+      });
+    }
+
+    backupNotice = `Restored saved session (${saved.steps.length} steps, ${saved.receipts.length} receipts, ${saved.publishQueue.length} media records).`;
+  }
+
+  async function handleClearSavedSession(): Promise<void> {
+    persistenceError = null;
+    try {
+      await clearLaunchSession();
+      savedSessionAvailable = null;
+      lastSavedAt = null;
+      backupNotice = "Cleared saved IndexedDB session.";
+    } catch (err: unknown) {
+      persistenceError =
+        err instanceof Error ? err.message : "Failed to clear saved session.";
+    }
+  }
+
+  function handleDownloadBackup(): void {
+    if (!assetPack) return;
+    backupNotice = null;
+    try {
+      const zipBytes = buildLocalBackupZip({
+        pack: assetPack,
+        collectionId: capturedCollectionId ?? undefined,
+        receipts,
+        publishQueue,
+      });
+      const blob = new Blob([new Uint8Array(zipBytes)], { type: "application/zip" });
+      const url = URL.createObjectURL(blob);
+      const slug =
+        assetPack.summary.collection.name
+          .toLowerCase()
+          .replace(/[^a-z0-9]+/g, "-")
+          .replace(/^-+|-+$/g, "") || "collection";
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = `${slug}-launch-backup.zip`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      backupNotice = `Downloaded "${link.download}" (${receipts.length} receipts, ${publishQueue.length} queue records).`;
+    } catch (err: unknown) {
+      persistenceError =
+        err instanceof Error ? err.message : "Failed to generate backup ZIP.";
+    }
+  }
+
+  async function handleUnlockWallet(): Promise<void> {
+    walletError = null;
+    walletNotice = null;
+    walletBusy = true;
+
+    let parsedSecret: Uint8Array | null = null;
+    const rawCopy = rawSecretHex;
+    // Immediately clear text input so the hex string does not linger in DOM state.
+    rawSecretHex = "";
+
+    try {
+      parsedSecret = parseSecretHexToBytes(rawCopy);
+      const validIndex =
+        walletMode === "master" ? validateAddressIndexInput(Number(addressIndexInput)) : 0;
+
+      const prover = await getProverClient();
+      const address =
+        walletMode === "master"
+          ? await prover.deriveAddressFromMaster(parsedSecret, validIndex)
+          : await prover.deriveAddress(parsedSecret);
+
+      clearCurrentWallet();
+      wallet = {
+        mode: walletMode,
+        secret: parsedSecret,
+        addressIndex: validIndex,
+        address,
+      };
+      parsedSecret = null;
+      walletNotice = `Unlocked in Web Worker memory (${walletMode === "master" ? `index ${validIndex}` : "direct spend"}).`;
+    } catch (err: unknown) {
+      wipeBytes(parsedSecret);
+      walletError = err instanceof Error ? err.message : "Failed to unlock wallet.";
+    } finally {
+      walletBusy = false;
+    }
+  }
+
+  async function handleGenerateDisposableWallet(): Promise<void> {
+    walletError = null;
+    walletNotice = null;
+    walletBusy = true;
+    rawSecretHex = "";
+
+    let generated: Uint8Array | null = null;
+    try {
+      const prover = await getProverClient();
+      generated = await prover.generateSecret();
+      const validIndex =
+        walletMode === "master" ? validateAddressIndexInput(Number(addressIndexInput)) : 0;
+      const address =
+        walletMode === "master"
+          ? await prover.deriveAddressFromMaster(generated, validIndex)
+          : await prover.deriveAddress(generated);
+
+      clearCurrentWallet();
+      wallet = {
+        mode: walletMode,
+        secret: generated,
+        addressIndex: validIndex,
+        address,
+      };
+      generated = null;
+      walletNotice = "Disposable local test wallet generated inside Web Worker (in-memory only).";
+    } catch (err: unknown) {
+      wipeBytes(generated);
+      walletError = err instanceof Error ? err.message : "Could not generate disposable wallet.";
+    } finally {
+      walletBusy = false;
+    }
+  }
+
+  function handleLockAndWipe(): void {
+    rawSecretHex = "";
+    walletError = null;
+    clearCurrentWallet();
+    disposeProverWorker();
+    walletNotice = "Secret buffer zeroed and prover Worker terminated.";
+  }
+
+  async function handleRefreshChain(): Promise<void> {
+    chainLoading = true;
+    rpcErrorInfo = null;
+    try {
+      chainStatus = await fetchChainStatus((method, params) => callRpcOrThrow(method, params));
+    } catch (err: unknown) {
+      rpcErrorInfo = classifyErrorBanner(err);
+    } finally {
+      chainLoading = false;
+    }
+  }
+
+  function validateAndBuildListingOptions(): ListingOptions | undefined {
+    if (!listEnabled) return undefined;
+    parseNoidToMicronoid(listPriceNoid);
+    const offset = Math.max(1, Math.floor(Number(listExpiryOffset) || 20_000));
+    return {
+      enabled: true,
+      priceNoid: listPriceNoid.trim(),
+      expiryOffsetBlocks: offset,
+      editions: listSelection,
+    };
+  }
+
+  async function callPublishMedia(
+    payload: Parameters<typeof publishMedia>[0],
+  ): Promise<{
+    status: number;
+    ok: boolean;
+    body?: Record<string, unknown> | string;
+    deduplicated?: boolean;
+    retryable?: boolean;
+    error?: string;
+  }> {
+    try {
+      const res = await publishMedia(payload);
+      return {
+        status: res.status,
+        ok: res.ok,
+        body: res.body ?? undefined,
+        deduplicated: res.deduplicated,
+      };
+    } catch (err: unknown) {
+      const status =
+        typeof err === "object" && err !== null && "status" in err
+          ? Number((err as { status: unknown }).status)
+          : 0;
+      const retryable =
+        typeof err === "object" && err !== null && "retryable" in err
+          ? Boolean((err as { retryable: unknown }).retryable)
+          : true;
+      return {
+        status,
+        ok: false,
+        retryable,
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+  }
+
+  async function executeQueue(resumeExisting: boolean): Promise<void> {
+    if (!assetPack || !wallet) return;
+    launchError = null;
+    rpcErrorInfo = null;
+    backupNotice = null;
+
+    let stepsToRun: QueueStep[];
+    try {
+      if (resumeExisting && queueSteps.length > 0) {
+        stepsToRun = queueSteps.map((s) => ({ ...s }));
+      } else {
+        const colMetaHash = collectionMetadataHash;
+        if (!colMetaHash) {
+          launchError = "Missing collection metadataHash. Re-generate your asset pack first.";
+          return;
+        }
+        const listing = validateAndBuildListingOptions();
+        const clampedBatch = Math.max(
+          1,
+          Math.min(NFT_BATCH_LIMIT, Math.floor(Number(batchSize) || NFT_BATCH_LIMIT)),
+        );
+        batchSize = clampedBatch;
+
+        activeSessionId = `session-${Date.now()}`;
+        receipts = [];
+        publishQueue = [];
+        stepsToRun = buildLaunchQueueSteps({
+          collectionName: assetPack.summary.collection.name,
+          collectionMetadataHash: colMetaHash,
+          editionMetadataHashes: assetPack.editions.map((ed) => ed.metadataHash),
+          totalSupply: assetPack.editions.length,
+          batchSize: clampedBatch,
+          collectionId: capturedCollectionId ?? undefined,
+          listing,
+          currentHeight: chainStatus?.height,
+        });
+        queueSteps = stepsToRun.map((s) => ({ ...s }));
+      }
+    } catch (err: unknown) {
+      launchError = err instanceof Error ? err.message : "Invalid launch configuration.";
+      return;
+    }
+
+    isLaunching = true;
+    try {
+      const prover = await getProverClient();
+      const result = await runLaunchQueue({
+        steps: stepsToRun,
+        prover,
+        wallet,
+        callRpcFn: (method, params) => callRpcOrThrow(method, params),
+        publishFn: callPublishMedia,
+        mediaAssetsByHash,
+        initialReceipts: receipts,
+        initialPublishQueue: publishQueue,
+        initialCollectionId: capturedCollectionId ?? undefined,
+        onPersistSession: async (state) => {
+          await persistSnapshot(state);
+        },
+        onUpdate: (updated) => {
+          queueSteps = updated.map((s) => ({ ...s }));
+          const foundCol = updated.find((s) => s.collectionId)?.collectionId;
+          if (foundCol) capturedCollectionId = foundCol;
+        },
+        onReceiptSaved: (nextReceipts) => {
+          receipts = nextReceipts.map((r) => ({ ...r, metadataHashes: [...r.metadataHashes] }));
+        },
+        onPublishUpdate: (nextQueue) => {
+          publishQueue = nextQueue.map((p) => ({ ...p }));
+        },
+        maxTipRetries: 3,
+        pollIntervalMs: 1500,
+        maxPollAttempts: 20,
+        publishMaxRetries: 3,
+        publishBaseDelayMs: 300,
+      });
+
+      queueSteps = result.steps.map((s) => ({ ...s }));
+      receipts = result.receipts.map((r) => ({ ...r, metadataHashes: [...r.metadataHashes] }));
+      publishQueue = result.publishQueue.map((p) => ({ ...p }));
+      if (result.collectionId) {
+        capturedCollectionId = result.collectionId;
+      }
+
+      if (!result.ok) {
+        const failed = result.steps.find((s) => s.id === result.failedStepId);
+        launchError = failed?.error ?? "Launch queue paused with an error.";
+        if (failed?.errorKind === "pylon_gateway" || failed?.errorKind === "tip_changed") {
+          rpcErrorInfo = {
+            kind: failed.errorKind,
+            label:
+              failed.errorKind === "pylon_gateway"
+                ? `Pylon Gateway Error (${failed.lastErrorCode ?? "HTTP >= 400"})`
+                : "Chain Tip Changed (-32041)",
+            httpStatus: failed.errorKind === "pylon_gateway" ? 403 : 200,
+            code: failed.lastErrorCode ?? null,
+            message: failed.error ?? "RPC error during launch.",
+          };
+        }
+      }
+    } catch (err: unknown) {
+      rpcErrorInfo = classifyErrorBanner(err);
+      launchError = err instanceof Error ? err.message : "Launch execution failed.";
+    } finally {
+      isLaunching = false;
+    }
+  }
+
+  async function handleRetryPendingPublishes(): Promise<void> {
+    if (publishQueue.length === 0) return;
+    isRetryingPublishes = true;
+    persistenceError = null;
+    try {
+      const updated = await retryPendingPublishes({
+        records: publishQueue,
+        assetsByHash: mediaAssetsByHash,
+        publishFn: callPublishMedia,
+        onRecordUpdate: async (nextQueue) => {
+          publishQueue = nextQueue.map((p) => ({ ...p }));
+          await persistSnapshot({
+            collectionId: capturedCollectionId ?? undefined,
+            steps: queueSteps,
+            receipts,
+            publishQueue: nextQueue,
+          });
+        },
+        maxRetries: 3,
+        baseDelayMs: 300,
+      });
+      publishQueue = updated.map((p) => ({ ...p }));
+    } finally {
+      isRetryingPublishes = false;
+    }
+  }
+
+  function formatPreviewCaption(item: MediaPublishRecord): { label: string; title: string } {
+    if (item.kind === "collection") {
+      return { label: "collection.png", title: "images/collection.png" };
+    }
+    const id = item.editionId ?? 0;
+    const filename = id > 0 ? `${id}.png` : `${item.metadataHash.slice(0, 8)}.png`;
+    return { label: filename, title: `images/${filename}` };
+  }
+
+  function shortHex(hex: string, head = 10, tail = 6): string {
+    return hex.length > head + tail + 2 ? `${hex.slice(0, head)}…${hex.slice(-tail)}` : hex;
+  }
+
+  function stepStatusClass(status: QueueStep["status"]): string {
+    if (status === "confirmed") return "pill pill-ok";
+    if (status === "failed") return "pill pill-err";
+    if (status === "retrying") return "pill pill-warn";
+    if (status === "pending") return "pill";
+    return "pill pill-accent";
+  }
+
+  function publishStatusClass(status: MediaPublishRecord["status"]): string {
+    if (status === "published") return "pill pill-ok";
+    if (status === "failed") return "pill pill-err";
+    if (status === "publishing") return "pill pill-accent";
+    return "pill";
+  }
+
+  async function copyValue(key: string, value: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(value);
+      copiedKey = key;
+      setTimeout(() => {
+        if (copiedKey === key) copiedKey = null;
+      }, 1400);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts.
+    }
+  }
+
+  onMount(() => {
+    void loadLatestLaunchSession()
+      .then((found) => {
+        if (found) {
+          savedSessionAvailable = found;
+          lastSavedAt = found.updatedAt || found.savedAt;
+        }
+      })
+      .catch(() => {
+        // IndexedDB may be disabled in strict private browsing.
+      });
+  });
+
+  onDestroy(() => {
+    clearCurrentWallet();
+  });
+</script>
+
+<div class="launch-root">
+  <!-- 1. Save-First Persistence (IndexedDB + Backup ZIP) -->
+  <section class="launch-card" aria-label="Save-first local persistence">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title">1 · Save-First Local Recovery</h2>
+        <p class="card-sub">
+          Collection PNGs, canonical manifests, confirmed receipts, and media publish status are
+          saved to browser IndexedDB <strong>before</strong> broadcasting — never storing wallet
+          secrets.
+        </p>
+      </div>
+      <div class="head-actions">
+        <span
+          class={lastSavedAt ? "pill pill-ok" : "pill"}
+          data-testid="persistence-status"
+        >
+          {lastSavedAt
+            ? `Saved locally (IndexedDB) · ${new Date(lastSavedAt).toLocaleTimeString()}`
+            : "Not saved yet"}
+        </span>
+      </div>
+    </div>
+
+    <div class="summary-strip">
+      <div class="summary-cell">
+        <span class="cell-label">Images Saved</span>
+        <span class="cell-val mono">{persistenceCounts.images}</span>
+      </div>
+      <div class="summary-cell">
+        <span class="cell-label">Manifests Saved</span>
+        <span class="cell-val mono">{persistenceCounts.manifests}</span>
+      </div>
+      <div class="summary-cell">
+        <span class="cell-label">Verified Receipts</span>
+        <span class="cell-val mono">{persistenceCounts.receipts}</span>
+      </div>
+      <div class="summary-cell">
+        <span class="cell-label">Pending Publishes</span>
+        <span class="cell-val mono">{persistenceCounts.pendingPublishes}</span>
+      </div>
+    </div>
+
+    <div class="btn-row">
+      {#if savedSessionAvailable}
+        <button
+          type="button"
+          class="btn btn-primary btn-sm"
+          data-testid="btn-resume-session"
+          disabled={isLaunching || isRetryingPublishes}
+          onclick={() => void handleResumeSavedSession()}
+        >
+          Resume Saved Session
+        </button>
+      {/if}
+
+      <button
+        type="button"
+        class="btn btn-ghost btn-sm"
+        data-testid="btn-download-backup"
+        disabled={!assetPack}
+        onclick={handleDownloadBackup}
+      >
+        Download Backup &amp; Receipts (.zip)
+      </button>
+
+      {#if savedSessionAvailable}
+        <button
+          type="button"
+          class="btn btn-danger-ghost btn-sm"
+          disabled={isLaunching || isRetryingPublishes}
+          onclick={() => void handleClearSavedSession()}
+        >
+          Clear Saved Session
+        </button>
+      {/if}
+    </div>
+
+    {#if backupNotice}
+      <p class="wallet-note">{backupNotice}</p>
+    {/if}
+
+    {#if persistenceError}
+      <div class="inline-alert" role="alert">
+        <p class="alert-body">{persistenceError}</p>
+      </div>
+    {/if}
+  </section>
+
+  <!-- 2. Asset Pack Readiness -->
+  <section class="launch-card" aria-label="Asset pack summary">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title">2 · Asset Pack Readiness</h2>
+        <p class="card-sub">
+          Verified PNG images and canonical Parano1d v{PARANO1D_PROTOCOL_VERSION} manifests from
+          Stage 2 (Generate). Published natively to <span class="mono">parano1d-media</span>.
+        </p>
+      </div>
+      {#if assetPack}
+        <span class="pill pill-ok mono">{assetPack.editions.length} editions ready</span>
+      {:else}
+        <span class="pill pill-warn">No asset pack loaded</span>
+      {/if}
+    </div>
+
+    {#if !assetPack}
+      <div class="empty-pack">
+        <p class="empty-copy">
+          Generate a collection or import an asset pack ZIP/folder in Stage 2, or resume a saved
+          IndexedDB session above.
+        </p>
+        <button type="button" class="btn btn-primary" onclick={onGoToGenerate}>
+          Go to 2 · Generate
+        </button>
+      </div>
+    {:else}
+      <div class="summary-strip">
+        <div class="summary-cell">
+          <span class="cell-label">Collection</span>
+          <span class="cell-val">{assetPack.summary.collection.name}</span>
+        </div>
+        <div class="summary-cell">
+          <span class="cell-label">Editions</span>
+          <span class="cell-val mono">{assetPack.editions.length}</span>
+        </div>
+        <div class="summary-cell">
+          <span class="cell-label">Resolution</span>
+          <span class="cell-val mono">
+            {assetPack.summary.collection.width} × {assetPack.summary.collection.height} px
+          </span>
+        </div>
+        <div class="summary-cell">
+          <span class="cell-label">Collection metadataHash</span>
+          <span class="cell-val mono" title={collectionMetadataHash ?? ""}>
+            {collectionMetadataHash ? shortHex(collectionMetadataHash, 10, 8) : "—"}
+          </span>
+        </div>
+      </div>
+    {/if}
+  </section>
+
+  <!-- 3 & 4. Wallet Unlock + Live Chain Status -->
+  <div class="two-col">
+    <section class="launch-card" aria-label="Non-custodial wallet unlock">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">3 · Non-Custodial Wallet Unlock</h2>
+          <p class="card-sub">Browser Web Worker only — zero server custody.</p>
+        </div>
+        {#if wallet}
+          <span class="pill pill-ok">Unlocked</span>
+        {:else}
+          <span class="pill">Locked</span>
+        {/if}
+      </div>
+
+      <div class="security-banner">
+        Secrets stay strictly inside this browser's Web Worker memory — never sent to Hono or
+        saved to browser storage or IndexedDB.
+      </div>
+
+      <div class="wallet-form">
+        <div class="wallet-row">
+          <label class="field">
+            <span>Key Mode</span>
+            <select
+              class="field-input"
+              bind:value={walletMode}
+              data-testid="launch-wallet-mode"
+              disabled={walletBusy}
+            >
+              <option value="master">Master Secret (HD index)</option>
+              <option value="spend">Direct Spend Secret</option>
+            </select>
+          </label>
+
+          {#if walletMode === "master"}
+            <label class="field">
+              <span>Address Index</span>
+              <input
+                type="number"
+                class="field-input mono"
+                min="0"
+                max="99999"
+                step="1"
+                bind:value={addressIndexInput}
+                data-testid="launch-address-index"
+                disabled={walletBusy}
+              />
+            </label>
+          {/if}
+        </div>
+
+        <label class="field">
+          <span>32-byte Secret Hex (64 hex chars, cleared on unlock)</span>
+          <input
+            type="password"
+            class="field-input mono"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="0x… or 64 hexadecimal characters"
+            bind:value={rawSecretHex}
+            data-testid="launch-secret-input"
+            disabled={walletBusy}
+          />
+        </label>
+
+        <div class="btn-row">
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            data-testid="launch-unlock-btn"
+            disabled={walletBusy || !rawSecretHex.trim()}
+            onclick={() => void handleUnlockWallet()}
+          >
+            {walletBusy ? "Deriving…" : "Unlock Wallet"}
+          </button>
+
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            data-testid="launch-generate-wallet-btn"
+            disabled={walletBusy}
+            onclick={() => void handleGenerateDisposableWallet()}
+          >
+            Generate Disposable
+          </button>
+
+          {#if wallet}
+            <button
+              type="button"
+              class="btn btn-danger-ghost btn-sm"
+              data-testid="launch-lock-btn"
+              onclick={handleLockAndWipe}
+            >
+              Lock &amp; Wipe
+            </button>
+          {/if}
+        </div>
+      </div>
+
+      {#if walletError}
+        <div class="inline-alert" role="alert">
+          <p class="alert-body">{walletError}</p>
+        </div>
+      {/if}
+
+      {#if walletNotice}
+        <p class="wallet-note">{walletNotice}</p>
+      {/if}
+
+      {#if wallet}
+        <div class="address-box">
+          <span class="cell-label">Derived Parano1d Address ({wallet.mode})</span>
+          <code class="address-val mono" data-testid="launch-derived-address">
+            {wallet.address}
+          </code>
+        </div>
+      {/if}
+    </section>
+
+    <section class="launch-card" aria-label="Live chain and protocol status">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">4 · Live Chain Status</h2>
+          <p class="card-sub mono">POST /api/rpc</p>
+        </div>
+        <button
+          type="button"
+          class="btn btn-ghost btn-sm"
+          data-testid="launch-refresh-chain"
+          disabled={chainLoading}
+          onclick={() => void handleRefreshChain()}
+        >
+          {chainLoading ? "Refreshing…" : "Refresh Chain"}
+        </button>
+      </div>
+
+      {#if rpcErrorInfo}
+        <div class="inline-alert" role="alert" data-testid="launch-rpc-error">
+          <span class="alert-title">
+            {rpcErrorInfo.label}
+            {#if rpcErrorInfo.httpStatus > 0}
+              <span class="mono"> · HTTP {rpcErrorInfo.httpStatus}</span>
+            {/if}
+            {#if rpcErrorInfo.code !== null}
+              <span class="mono"> · code {rpcErrorInfo.code}</span>
+            {/if}
+          </span>
+          <p class="alert-body">{rpcErrorInfo.message}</p>
+        </div>
+      {/if}
+
+      <div class="chain-panel" data-testid="launch-chain-status">
+        {#if !chainStatus}
+          <p class="card-note">
+            Click <strong>Refresh Chain</strong> to query block height, native protocol activation,
+            and <span class="mono">nft_batch_limit</span> through the Pylon RPC proxy.
+          </p>
+        {:else}
+          <dl class="kv-list">
+            <div class="kv-row">
+              <dt>Block height</dt>
+              <dd class="mono">{chainStatus.height.toLocaleString("en-US")}</dd>
+            </div>
+            <div class="kv-row">
+              <dt>Best hash</dt>
+              <dd class="mono" title={chainStatus.bestHash}>{shortHex(chainStatus.bestHash, 10, 8)}</dd>
+            </div>
+            <div class="kv-row">
+              <dt>Peers</dt>
+              <dd class="mono">{chainStatus.peerCount ?? "—"}</dd>
+            </div>
+            <div class="kv-row">
+              <dt>Native protocol</dt>
+              <dd class={chainStatus.activeAtNextBlock && chainStatus.runtimeAvailable ? "ok-text" : "warn-text"}>
+                {chainStatus.activeAtNextBlock && chainStatus.runtimeAvailable
+                  ? "Active & ready"
+                  : "Pending / unavailable"}
+              </dd>
+            </div>
+            <div class="kv-row">
+              <dt>nft_batch_limit</dt>
+              <dd class="mono">{chainStatus.nftBatchLimit}</dd>
+            </div>
+          </dl>
+        {/if}
+      </div>
+    </section>
+  </div>
+
+  <!-- 5. Resilient Launch Queue -->
+  <section class="launch-card" aria-label="On-chain launch queue">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title">5 · On-Chain Launch Queue</h2>
+        <p class="card-sub">
+          Saves state first, proves intents in Web Worker, auto-retries <span class="mono">-32041</span>
+          TipChanged, builds verified native receipts, and publishes straight to
+          <span class="mono">parano1d-media</span>.
+        </p>
+      </div>
+    </div>
+
+    <div class="queue-controls">
+      <label class="field">
+        <span>Mint Batch Size (1–{NFT_BATCH_LIMIT})</span>
+        <input
+          type="number"
+          class="field-input mono"
+          min="1"
+          max={NFT_BATCH_LIMIT}
+          step="1"
+          bind:value={batchSize}
+          data-testid="launch-batch-size"
+          disabled={isLaunching}
+        />
+      </label>
+
+      <label class="checkbox-field">
+        <input
+          type="checkbox"
+          bind:checked={listEnabled}
+          data-testid="launch-list-enabled"
+          disabled={isLaunching}
+        />
+        <span>Create initial listing after mint</span>
+      </label>
+
+      {#if listEnabled}
+        <label class="field">
+          <span>Listing Price (NOID)</span>
+          <input
+            type="text"
+            class="field-input mono"
+            bind:value={listPriceNoid}
+            placeholder="1.0"
+            data-testid="launch-list-price"
+            disabled={isLaunching}
+          />
+        </label>
+
+        <label class="field">
+          <span>Expiry Offset (blocks)</span>
+          <input
+            type="number"
+            class="field-input mono"
+            min="10"
+            step="100"
+            bind:value={listExpiryOffset}
+            disabled={isLaunching}
+          />
+        </label>
+
+        <label class="field">
+          <span>Editions to List</span>
+          <select class="field-input" bind:value={listSelection} disabled={isLaunching}>
+            <option value="first">First edition (#1)</option>
+            <option value="all">All editions</option>
+          </select>
+        </label>
+      {/if}
+    </div>
+
+    <div class="btn-row">
+      <button
+        type="button"
+        class="btn btn-primary"
+        data-testid="launch-start-btn"
+        disabled={!assetPack || !wallet || isLaunching}
+        onclick={() => void executeQueue(false)}
+      >
+        {isLaunching ? "Launching…" : "Launch Collection"}
+      </button>
+
+      {#if hasResumableSteps}
+        <button
+          type="button"
+          class="btn btn-ghost"
+          data-testid="launch-resume-btn"
+          disabled={!assetPack || !wallet || isLaunching}
+          onclick={() => void executeQueue(true)}
+        >
+          Resume Queue
+        </button>
+      {/if}
+    </div>
+
+    {#if launchError}
+      <div class="inline-alert" role="alert">
+        <span class="alert-title">Launch Queue Paused</span>
+        <p class="alert-body">{launchError}</p>
+      </div>
+    {/if}
+
+    <div class="queue-list" data-testid="launch-queue-list">
+      {#if queueSteps.length === 0}
+        <p class="card-note">
+          Unlock your wallet and click <strong>Launch Collection</strong> to prepare, save, prove,
+          and submit <span class="mono">create_collection</span>, batched
+          <span class="mono">mint_nfts</span>, and optional <span class="mono">list_nft</span>
+          intents.
+        </p>
+      {:else}
+        {#each queueSteps as step (step.id)}
+          <article
+            class="step-row"
+            data-testid="launch-step-item"
+            data-step-kind={step.kind}
+            data-step-status={step.status}
+          >
+            <div class="step-main">
+              <div class="step-title-row">
+                <span class="step-label">{step.label}</span>
+                <span class={stepStatusClass(step.status)}>{step.status}</span>
+                {#if step.retries > 0}
+                  <span class="pill pill-warn mono">-32041 retry ×{step.retries}</span>
+                {/if}
+                {#if step.provingMs !== undefined}
+                  <span class="pill mono">{Math.round(step.provingMs)} ms prove</span>
+                {/if}
+                {#if step.txid && receiptByTxid.get(step.txid)?.verified}
+                  <span class="pill pill-ok mono">
+                    verified · height #{receiptByTxid.get(step.txid)?.checkedHeight}
+                  </span>
+                {/if}
+              </div>
+
+              {#if step.txid}
+                <div class="step-meta mono">
+                  txid: <span title={step.txid}>{shortHex(step.txid, 14, 10)}</span>
+                  {#if step.collectionId}
+                    · collection:
+                    <span title={step.collectionId}>{shortHex(step.collectionId, 10, 6)}</span>
+                  {/if}
+                </div>
+              {/if}
+
+              {#if step.error}
+                <div class="step-error">{step.error}</div>
+              {/if}
+            </div>
+          </article>
+        {/each}
+      {/if}
+    </div>
+  </section>
+
+  <!-- 6. Native parano1d-media Publication Queue & Previews -->
+  <section class="launch-card" aria-label="parano1d-media publication queue">
+    <div class="card-head">
+      <div>
+        <h2 class="card-title">6 · Native <span class="mono">parano1d-media</span> Publishing</h2>
+        <p class="card-sub">
+          Publishes canonical manifests and PNGs authenticated by confirmed batch receipts. Safe to
+          retry anytime without wallet secrets or re-minting.
+        </p>
+      </div>
+      <div class="head-actions">
+        {#if publishQueue.length > 0}
+          <span class="pill mono">{publishedCount} / {publishQueue.length} published</span>
+        {/if}
+        {#if pendingOrFailedPublishCount > 0}
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            data-testid="btn-retry-publishes"
+            disabled={isRetryingPublishes || isLaunching}
+            onclick={() => void handleRetryPendingPublishes()}
+          >
+            {isRetryingPublishes ? "Retrying…" : `Retry Pending Publishes (${pendingOrFailedPublishCount})`}
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    {#if publishQueue.length === 0}
+      <p class="card-note">
+        Media publication items appear automatically after <span class="mono">create_collection</span>
+        and each <span class="mono">mint_nfts</span> batch confirms and its receipt is verified.
+      </p>
+    {:else}
+      <div class="pub-list" data-testid="media-publish-queue">
+        {#each publishQueue as item (item.id)}
+          <article
+            class="pub-row"
+            data-testid="media-publish-item"
+            data-publish-status={item.status}
+          >
+            <div class="step-title-row">
+              <span class="step-label">
+                {item.kind === "collection"
+                  ? "Collection Cover & Manifest"
+                  : `Edition #${item.editionId ?? "?"}`}
+              </span>
+              <span class={publishStatusClass(item.status)}>{item.status}</span>
+              {#if item.deduplicated}
+                <span class="pill pill-accent mono">deduplicated</span>
+              {/if}
+              <span class="pill mono">attempts: {item.attempts}</span>
+            </div>
+
+            <div class="step-meta mono">
+              meta: <span title={item.metadataHash}>{shortHex(item.metadataHash, 10, 8)}</span>
+              · tx: <span title={item.txid}>{shortHex(item.txid, 10, 6)}</span>
+              {#if item.status === "published"}
+                ·
+                <a
+                  href={getMediaMetadataUrl(item.metadataHash)}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="gateway-link"
+                >
+                  manifest.json ↗
+                </a>
+              {/if}
+            </div>
+
+            {#if item.lastError && item.status !== "published"}
+              <div class="step-error">{item.lastError}</div>
+            {/if}
+          </article>
+        {/each}
+      </div>
+
+      {#if publishedPreviewCards.length > 0}
+        <div class="preview-strip">
+          {#each publishedPreviewCards as { item, caption } (item.id)}
+            <a
+              class="preview-tile"
+              href={getMediaMetadataUrl(item.metadataHash)}
+              target="_blank"
+              rel="noopener noreferrer"
+              title={caption.title}
+            >
+              <img
+                src={getMediaImageUrl(item.imageHash!)}
+                alt={`Published ${caption.label}`}
+                data-testid="published-preview-img"
+                loading="lazy"
+              />
+              <span class="preview-path mono" title={caption.title}>{caption.label}</span>
+            </a>
+          {/each}
+        </div>
+      {/if}
+    {/if}
+  </section>
+
+  <!-- 7. Post-Launch Noidium Handoff -->
+  {#if launchComplete}
+    <section class="handoff-card" data-testid="launch-handoff" aria-label="Post-launch handoff">
+      <div class="handoff-head">
+        <div>
+          <span class="pill pill-ok">Collection Launched</span>
+          <h2 class="handoff-title">Ready on Parano1d v{PARANO1D_PROTOCOL_VERSION}</h2>
+          <p class="handoff-sub">
+            Inspect holdings, verify receipts, and trade editions directly on Noidium.
+          </p>
+        </div>
+        <div class="head-actions">
+          <button
+            type="button"
+            class="btn btn-ghost"
+            disabled={!assetPack}
+            onclick={handleDownloadBackup}
+          >
+            Download Backup &amp; Receipts (.zip)
+          </button>
+          <a
+            href={NOIDIUM_NFTS_URL}
+            target="_blank"
+            rel="noopener noreferrer"
+            class="btn btn-primary"
+            data-testid="launch-noidium-link"
+          >
+            Trade on Noidium ↗
+          </a>
+        </div>
+      </div>
+
+      <div class="summary-strip">
+        <div class="summary-cell summary-wide">
+          <span class="cell-label">Collection ID</span>
+          <div class="copy-inline">
+            <code class="cell-val mono" data-testid="launch-collection-id">
+              {capturedCollectionId ?? "Confirmed"}
+            </code>
+            {#if capturedCollectionId}
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs"
+                onclick={() => void copyValue("collectionId", capturedCollectionId!)}
+              >
+                {copiedKey === "collectionId" ? "Copied" : "Copy"}
+              </button>
+            {/if}
+          </div>
+        </div>
+        <div class="summary-cell">
+          <span class="cell-label">Verified Receipts</span>
+          <span class="cell-val mono">{receipts.length}</span>
+        </div>
+        <div class="summary-cell">
+          <span class="cell-label">Published Media</span>
+          <span class="cell-val mono">{publishedCount} / {publishQueue.length}</span>
+        </div>
+      </div>
+
+      {#if confirmedTxids.length > 0}
+        <div class="txid-list">
+          {#each confirmedTxids as item, i (`${item.txid}-${i}`)}
+            <div class="txid-row">
+              <span class="txid-label">{item.label}</span>
+              <code class="txid-val mono">{item.txid}</code>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </section>
+  {/if}
+</div>
+
+<style>
+  .launch-root {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+  }
+
+  .launch-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-lg);
+    padding: 1.15rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.85rem;
+  }
+
+  .card-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+  }
+
+  .head-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+
+  .card-title {
+    margin: 0;
+    font-size: 1rem;
+    font-weight: 620;
+    letter-spacing: -0.015em;
+  }
+
+  .card-sub,
+  .card-note,
+  .empty-copy {
+    margin: 0.15rem 0 0;
+    font-size: 0.82rem;
+    color: var(--text-muted);
+    line-height: 1.45;
+  }
+
+  .empty-pack {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+    padding: 0.85rem 1rem;
+    border-radius: var(--radius-md);
+    background: var(--surface-inset);
+    border: 1px dashed var(--border-strong);
+  }
+
+  .summary-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 0.6rem;
+  }
+
+  .summary-cell {
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    padding: 0.65rem 0.78rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+    min-width: 0;
+  }
+
+  .summary-wide {
+    grid-column: span 2;
+  }
+
+  .copy-inline {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    min-width: 0;
+  }
+
+  .cell-label {
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-subtle);
+  }
+
+  .cell-val {
+    font-size: 0.86rem;
+    font-weight: 550;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .gateway-link {
+    font-size: 0.76rem;
+    color: var(--info);
+  }
+
+  .btn-xs {
+    min-height: 1.55rem;
+    padding: 0 0.45rem;
+    font-size: 0.72rem;
+    flex: none;
+  }
+
+  .btn-sm {
+    min-height: 2rem;
+    padding: 0 0.72rem;
+    font-size: 0.8rem;
+  }
+
+  .btn-danger-ghost {
+    background: transparent;
+    border-color: var(--err-border);
+    color: #fca5a5;
+  }
+
+  .btn-danger-ghost:hover:not(:disabled) {
+    background: var(--err-dim);
+    border-color: var(--err);
+    color: #fecaca;
+  }
+
+  .preview-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(112px, 1fr));
+    gap: 0.6rem;
+  }
+
+  .preview-tile {
+    display: flex;
+    flex-direction: column;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--surface-elevated);
+    overflow: hidden;
+    text-decoration: none;
+  }
+
+  .preview-tile img {
+    width: 100%;
+    aspect-ratio: 1 / 1;
+    object-fit: cover;
+    display: block;
+    background: #141922;
+  }
+
+  .preview-path {
+    padding: 0.25rem 0.4rem;
+    font-size: 0.68rem;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .two-col {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 1rem;
+  }
+
+  .security-banner {
+    padding: 0.55rem 0.75rem;
+    border-radius: var(--radius-sm);
+    background: var(--info-dim);
+    border: 1px solid var(--info-border);
+    font-size: 0.79rem;
+    color: #bae6fd;
+    line-height: 1.45;
+  }
+
+  .wallet-form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+
+  .wallet-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 128px;
+    gap: 0.6rem;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+  }
+
+  .field-input {
+    width: 100%;
+    min-height: 2.15rem;
+    padding: 0.36rem 0.62rem;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border-strong);
+    background: var(--surface-inset);
+    color: var(--text);
+    font-size: 0.84rem;
+  }
+
+  .checkbox-field {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.5rem;
+    font-size: 0.84rem;
+    color: var(--text);
+    cursor: pointer;
+    padding-top: 1.1rem;
+  }
+
+  .btn-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+
+  .wallet-note {
+    margin: 0;
+    font-size: 0.78rem;
+    color: var(--text-muted);
+  }
+
+  .address-box {
+    background: var(--surface-inset);
+    border: 1px solid var(--ok-border);
+    border-radius: var(--radius-sm);
+    padding: 0.65rem 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+  }
+
+  .address-val {
+    font-size: 0.8rem;
+    color: #86efac;
+    word-break: break-all;
+  }
+
+  .inline-alert {
+    padding: 0.65rem 0.82rem;
+    border-radius: var(--radius-sm);
+    background: var(--err-dim);
+    border: 1px solid var(--err-border);
+  }
+
+  .alert-title {
+    display: block;
+    font-size: 0.82rem;
+    font-weight: 600;
+    color: #fca5a5;
+    margin-bottom: 0.15rem;
+  }
+
+  .alert-body {
+    margin: 0;
+    font-size: 0.8rem;
+    color: #fecaca;
+    word-break: break-word;
+  }
+
+  .chain-panel {
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 0.85rem;
+    flex: 1;
+  }
+
+  .kv-list {
+    margin: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .kv-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 1rem;
+    padding-bottom: 0.42rem;
+    border-bottom: 1px solid var(--border);
+    font-size: 0.82rem;
+  }
+
+  .kv-row:last-child {
+    border-bottom: 0;
+    padding-bottom: 0;
+  }
+
+  .kv-row dt {
+    color: var(--text-muted);
+    flex: none;
+  }
+
+  .kv-row dd {
+    margin: 0;
+    color: var(--text);
+    text-align: right;
+    word-break: break-all;
+  }
+
+  .ok-text {
+    color: #4ade80;
+    font-weight: 550;
+  }
+
+  .warn-text {
+    color: var(--accent-strong);
+    font-weight: 550;
+  }
+
+  .queue-controls {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+    gap: 0.7rem;
+    align-items: start;
+  }
+
+  .queue-list,
+  .pub-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .step-row,
+  .pub-row {
+    background: var(--surface-elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-md);
+    padding: 0.75rem 0.9rem;
+  }
+
+  .step-main,
+  .pub-row {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+
+  .step-title-row {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+
+  .step-label {
+    font-size: 0.88rem;
+    font-weight: 600;
+    color: var(--text);
+    margin-right: auto;
+  }
+
+  .step-meta {
+    font-size: 0.74rem;
+    color: var(--text-muted);
+    word-break: break-all;
+  }
+
+  .step-error {
+    font-size: 0.78rem;
+    color: #fca5a5;
+  }
+
+  .handoff-card {
+    background: var(--surface);
+    border: 1px solid var(--ok-border);
+    border-radius: var(--radius-lg);
+    padding: 1.25rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.95rem;
+  }
+
+  .handoff-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 1rem;
+    flex-wrap: wrap;
+  }
+
+  .handoff-title {
+    margin: 0.45rem 0 0.2rem;
+    font-size: 1.2rem;
+    font-weight: 650;
+  }
+
+  .handoff-sub {
+    margin: 0;
+    font-size: 0.86rem;
+    color: var(--text-muted);
+  }
+
+  .txid-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+
+  .txid-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    padding: 0.42rem 0.68rem;
+    border-radius: var(--radius-sm);
+    background: var(--surface-inset);
+    border: 1px solid var(--border);
+    font-size: 0.78rem;
+  }
+
+  .txid-label {
+    color: var(--text-muted);
+  }
+
+  .txid-val {
+    color: var(--accent-strong);
+    word-break: break-all;
+  }
+
+  @media (max-width: 900px) {
+    .two-col,
+    .summary-strip {
+      grid-template-columns: 1fr;
+    }
+
+    .summary-wide {
+      grid-column: auto;
+    }
+
+    .wallet-row {
+      grid-template-columns: 1fr;
+    }
+  }
+</style>
