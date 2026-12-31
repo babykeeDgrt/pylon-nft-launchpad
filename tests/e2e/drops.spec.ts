@@ -552,3 +552,459 @@ test.describe("Pylon Drops Launchpad E2E (Supabase-backed API via MemoryDropsSto
     expect(consoleErrors).toEqual([]);
   });
 });
+
+const WAVE_DROP_ID = "d".repeat(64);
+const WAVE_CREATOR_TOKEN = "pyl_ct_e2e_wave_manage_token_9876543210";
+const WRONG_WALLET_SECRET = "7f3c9a1e5b8d2046c3e7f1a90b5d4286e1c93a7f502d8b4e6a1c9f3075d24e8b";
+const E2E_WAVE_ARTIFACT_DIR =
+  "/home/michael/.gemini/antigravity/brain/88bcd5bc-9930-4e3d-b0e9-a25f0a76cdd3";
+
+test.describe("Creator Manager Batch Wave Listing E2E", () => {
+  let rpcStub: E2eRpcStub;
+  let mediaStub: E2eMediaStub;
+  let appServer: E2eAppServer;
+  let dropsStore: MemoryDropsStore;
+
+  test.beforeAll(async () => {
+    mkdirSync(E2E_WAVE_ARTIFACT_DIR, { recursive: true });
+    rpcStub = await startE2eRpcStub({
+      apiKey: STUB_PYLON_API_KEY,
+      skipTipChangedInjection: true,
+    });
+    mediaStub = await startE2eMediaStub({
+      verifyReceipt: rpcStub.verifyReceipt,
+      getReceiptMetadataHashes: rpcStub.getReceiptMetadataHashes,
+      simulateTransient503Count: 0,
+    });
+    dropsStore = new MemoryDropsStore();
+
+    const nowMs = Date.now();
+    const creatorTokenHash = sha256Hex(WAVE_CREATOR_TOKEN);
+
+    // Seed on-chain state for a list_when_live drop with 6 minted editions:
+    // #1 unlisted, #2 cancelled, #3 unlisted, #4 unlisted, #5 listed, #6 sold.
+    rpcStub.seedCollection({
+      collection_id: WAVE_DROP_ID,
+      creator: rpcStub.fixtureAddress,
+      maximum_items: "6",
+      issued_items: "6",
+      metadata_hash: "d".repeat(64),
+    });
+    for (const serial of ["1", "2", "3", "4"]) {
+      rpcStub.seedHolding({
+        collection_id: WAVE_DROP_ID,
+        serial,
+        owner: rpcStub.fixtureAddress,
+        metadata_hash: `${serial}${serial}`.repeat(32),
+      });
+    }
+    rpcStub.seedListing({
+      collection_id: WAVE_DROP_ID,
+      serial: "5",
+      seller: rpcStub.fixtureAddress,
+      ask_micronoid: "1500000",
+      expiry_height: 300_000,
+      metadata_hash: "55".repeat(32),
+    });
+
+    await dropsStore.createDrop({
+      collectionId: WAVE_DROP_ID,
+      creatorAddress: rpcStub.fixtureAddress,
+      creatorTokenHash,
+      name: "Batch Wave Robots",
+      description: "Live list_when_live drop for batch wave listing E2E coverage.",
+      website: "https://example.com/batchwave",
+      coverImageHash: null,
+      collectionMetadataHash: "d".repeat(64),
+      totalSupply: 6,
+      mintedCount: 6,
+      listedCount: 1,
+      soldCount: 1,
+      mintPriceMicronoid: "1500000",
+      allowlistEnabled: false,
+      allowlistStartAt: null,
+      allowlistPriceMicronoid: null,
+      startAt: new Date(nowMs - 20 * 60_000).toISOString(),
+      endAt: new Date(nowMs + 24 * 60 * 60_000).toISOString(),
+      startHeight: null,
+      endHeight: null,
+      maxPerAddress: 6,
+      maxPerTx: 6,
+      listingStrategy: "list_when_live",
+      proofReceiptTxid: "e".repeat(64),
+      published: true,
+      syncedAt: new Date(nowMs).toISOString(),
+    });
+    await recomputeEditionRarityAndSave(dropsStore, WAVE_DROP_ID, [
+      {
+        collectionId: WAVE_DROP_ID,
+        serial: 1,
+        name: "Wave Bot #1",
+        metadataHash: "11".repeat(32),
+        imageHash: null,
+        attributes: [{ trait_type: "Chassis", value: "Cobalt" }],
+        status: "unlisted",
+      },
+      {
+        collectionId: WAVE_DROP_ID,
+        serial: 2,
+        name: "Wave Bot #2",
+        metadataHash: "22".repeat(32),
+        imageHash: null,
+        attributes: [{ trait_type: "Chassis", value: "Amber" }],
+        status: "cancelled",
+      },
+      {
+        collectionId: WAVE_DROP_ID,
+        serial: 3,
+        name: "Wave Bot #3",
+        metadataHash: "33".repeat(32),
+        imageHash: null,
+        attributes: [{ trait_type: "Chassis", value: "Cobalt" }],
+        status: "unlisted",
+      },
+      {
+        collectionId: WAVE_DROP_ID,
+        serial: 4,
+        name: "Wave Bot #4",
+        metadataHash: "44".repeat(32),
+        imageHash: null,
+        attributes: [{ trait_type: "Chassis", value: "Mint" }],
+        status: "unlisted",
+      },
+      {
+        collectionId: WAVE_DROP_ID,
+        serial: 5,
+        name: "Wave Bot #5",
+        metadataHash: "55".repeat(32),
+        imageHash: null,
+        attributes: [{ trait_type: "Chassis", value: "Mint" }],
+        status: "listed",
+        askMicronoid: "1500000",
+        listingExpiryHeight: 300_000,
+      },
+      {
+        collectionId: WAVE_DROP_ID,
+        serial: 6,
+        name: "Wave Bot #6",
+        metadataHash: "66".repeat(32),
+        imageHash: null,
+        attributes: [{ trait_type: "Chassis", value: "Amber" }],
+        status: "sold",
+        buyerAddress: "o1previousbuyer000000000000000000000",
+        soldPriceMicronoid: "1500000",
+        soldAt: new Date(nowMs - 5 * 60_000).toISOString(),
+      },
+    ]);
+
+    const config: ServerConfig = {
+      port: 0,
+      pylonRpcUrl: rpcStub.url,
+      pylonApiKey: STUB_PYLON_API_KEY,
+      mediaUrl: mediaStub.baseUrl,
+      mediaOrigin: mediaStub.origin,
+      mediaConfigError: null,
+      allowedWebOrigin: "",
+      rpcTimeoutMs: 15_000,
+      supabaseUrl: null,
+      supabasePublishableKey: null,
+      supabaseSecretKey: null,
+    };
+    appServer = await startE2eAppServer(config, { dropsStore });
+  });
+
+  test.afterAll(async () => {
+    await appServer?.close();
+    await mediaStub?.close();
+    await rpcStub?.close();
+  });
+
+  test("wrong-wallet guard, selection controls, unsaved draft isolation, sequential wave listing with single final refresh, and 1440x960 screenshots", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    const consoleErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    page.on("console", (msg) => {
+      if (msg.type() === "error") consoleErrors.push(msg.text());
+    });
+    await page.route(/https:\/\/fonts\.(googleapis|gstatic)\.com\//, (route) =>
+      route.fulfill({ status: 200, contentType: "text/css", body: "" }),
+    );
+
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await page.goto(`${appServer.baseUrl}/#/drops/${WAVE_DROP_ID}`, { waitUntil: "networkidle" });
+    await expect(page.getByTestId("drop-detail-name")).toHaveText("Batch Wave Robots");
+
+    // 1. Unlock Creator Manager with creator manage token.
+    await page.getByTestId("drop-creator-token-input").fill(WAVE_CREATOR_TOKEN);
+    await page.getByTestId("drop-creator-token-save-btn").click();
+    const waveSection = page.getByTestId("drop-wave-section");
+    await expect(waveSection).toBeVisible();
+
+    // 2. Wrong-wallet guard blocks batch wave listing with a clear error.
+    await page.getByTestId("drop-wallet-mode").selectOption("spend");
+    await page.getByTestId("drop-secret-input").fill(WRONG_WALLET_SECRET);
+    await page.getByTestId("drop-unlock-btn").click();
+    await expect(page.getByTestId("drop-wallet-address")).toBeVisible();
+    await expect(page.getByTestId("drop-wallet-address")).not.toHaveText(rpcStub.fixtureAddress);
+
+    await page.getByTestId("drop-wave-open-btn").click();
+    await expect(page.getByTestId("drop-wave-error")).toContainText(/creator wallet|mismatch|does not match/i);
+    await expect(page.getByTestId("drop-wave-approval-modal")).toBeHidden();
+
+    // 3. Single-edition list & cancel guards also block wrong wallet without broadcasting.
+    const submitBeforeGuards = rpcStub.submittedIntents.length;
+    await page.getByTestId("drop-creator-list-1").click();
+    await expect(page.getByTestId("drop-detail-view")).toContainText(/creator wallet|does not match/i);
+    await page.getByTestId("drop-creator-cancel-5").click();
+    await expect(page.getByTestId("drop-detail-view")).toContainText(/creator wallet|does not match/i);
+    expect(rpcStub.submittedIntents.length).toBe(submitBeforeGuards);
+
+    // 4. Switch to real creator wallet.
+    await page.getByTestId("drop-lock-btn").click();
+    await page.getByTestId("drop-wallet-mode").selectOption("spend");
+    await page.getByTestId("drop-secret-input").fill(rpcStub.fixtureSecretHex);
+    await page.getByTestId("drop-unlock-btn").click();
+    await expect(page.getByTestId("drop-wallet-address")).toHaveText(rpcStub.fixtureAddress);
+
+    // 5. Unsaved Settings draft does NOT affect wave ask price (defaults to saved 1.5 NOID).
+    await expect(page.getByTestId("drop-wave-price")).toHaveValue("1.5");
+    await page.getByTestId("drop-manager-price").fill("99.99");
+    await expect(page.getByTestId("drop-wave-price")).toHaveValue("1.5");
+
+    // 6. Count presets + Include cancelled toggle + Serial range + explicit wave price + ETA preview.
+    // Default excludes cancelled (#2): eligible are #1, #3, #4 (3 editions).
+    await expect(page.getByTestId("drop-wave-preview")).toContainText("3 editions");
+    await expect(page.getByTestId("drop-wave-range-preview")).toContainText("#1");
+    await expect(page.getByTestId("drop-wave-eta")).toContainText(/ETA ~30s/i);
+
+    await page.getByTestId("drop-wave-preset-10").click();
+    await expect(page.getByTestId("drop-wave-count")).toHaveValue("10");
+    await expect(page.getByTestId("drop-wave-preview")).toContainText("3 editions");
+
+    await page.getByTestId("drop-wave-include-cancelled").check();
+    await expect(page.getByTestId("drop-wave-preview")).toContainText("4 editions");
+    await expect(page.getByTestId("drop-wave-range-preview")).toContainText("#1–#4");
+    await expect(page.getByTestId("drop-wave-eta")).toContainText(/ETA ~40s/i);
+
+    await page.getByTestId("drop-wave-preset-all").click();
+    await expect(page.getByTestId("drop-wave-preview")).toContainText("4 editions");
+
+    // Narrow with serial range 1..3 (includes #1 unlisted, #2 cancelled, #3 unlisted).
+    await page.getByTestId("drop-wave-mode").selectOption("range");
+    await page.getByTestId("drop-wave-start-serial").fill("1");
+    await page.getByTestId("drop-wave-end-serial").fill("3");
+    await expect(page.getByTestId("drop-wave-preview")).toContainText("3 editions");
+    await expect(page.getByTestId("drop-wave-range-preview")).toContainText("#1–#3");
+    await expect(page.getByTestId("drop-wave-eta")).toContainText(/ETA ~30s/i);
+
+    // Explicit wave price distinct from both saved 1.5 NOID and unsaved draft 99.99 NOID.
+    await page.getByTestId("drop-wave-price").fill("2.25");
+
+    // Screenshot 1: Creator Manager with Batch Wave Listing controls (1440x960).
+    await waveSection.scrollIntoViewIfNeeded();
+    await page.waitForTimeout(120);
+    await page.screenshot({
+      path: path.join(E2E_WAVE_ARTIFACT_DIR, "batch-wave-controls.png"),
+      fullPage: false,
+    });
+
+    // 7. Open TxApprovalModal review dialog before confirming.
+    await page.getByTestId("drop-wave-open-btn").click();
+    const waveModal = page.getByTestId("drop-wave-approval-modal");
+    await expect(waveModal).toBeVisible();
+    await expect(waveModal).toContainText("Review Wave Listing");
+    await expect(waveModal).toContainText("Batch Wave Robots");
+    await expect(waveModal).toContainText("#1–#3");
+    await expect(waveModal).toContainText("2.25 NOID");
+    await expect(waveModal).toContainText(/~30s/i);
+    await expect(waveModal.locator(`[title="${rpcStub.fixtureAddress}"]`)).toBeVisible();
+
+    // Screenshot 2: TxApprovalModal review dialog before confirming the wave (1440x960).
+    await page.waitForTimeout(120);
+    await page.screenshot({
+      path: path.join(E2E_WAVE_ARTIFACT_DIR, "batch-wave-modal-review.png"),
+      fullPage: false,
+    });
+
+    const chainInfoCallsBefore = rpcStub.requests.filter(
+      (r) => r.method === "paranoid_getChainInfo",
+    ).length;
+    const isDetailGet = (r: { method: string; url: string }) =>
+      r.method === "GET" && r.url.split("?")[0] === `/api/drops/${WAVE_DROP_ID}`;
+    const isConfirmListingPost = (r: { method: string; url: string }) =>
+      r.method === "POST" && r.url.split("?")[0] === `/api/drops/${WAVE_DROP_ID}/confirm-listing`;
+    const apiIdxBeforeWave = appServer.apiRequests.length;
+    const listIntentsBefore = rpcStub.submittedIntents.filter((i) => i.action === "list_nft").length;
+
+    // 8. Confirm wave listing sequentially and verify progress updates & Stop button.
+    await page.getByTestId("drop-wave-confirm-btn").click();
+    await expect(waveModal).toHaveAttribute("aria-busy", "true", { timeout: 5_000 });
+    await expect(page.getByTestId("drop-wave-stop-btn")).toBeVisible();
+    await expect(page.getByTestId("drop-wave-stop-btn")).toBeEnabled();
+
+    await expect(waveModal).toContainText("Listed 3 editions!", { timeout: 120_000 });
+    await expect(waveModal).toContainText(/Edition #1 · tx [0-9a-f]{64}/);
+    await expect(waveModal).toContainText(/Edition #2 · tx [0-9a-f]{64}/);
+    await expect(waveModal).toContainText(/Edition #3 · tx [0-9a-f]{64}/);
+
+    // Wait briefly to confirm only ONE final detail refresh ran (no per-edition thrashing).
+    await page.waitForTimeout(400);
+    const waveApiSlice = appServer.apiRequests.slice(apiIdxBeforeWave);
+    const confirmIndices = waveApiSlice
+      .map((r, idx) => (isConfirmListingPost(r) ? idx : -1))
+      .filter((idx) => idx >= 0);
+    expect(confirmIndices).toHaveLength(3);
+    const firstConfirmIdx = confirmIndices[0]!;
+    const lastConfirmIdx = confirmIndices[confirmIndices.length - 1]!;
+    const getsDuringLoop = waveApiSlice
+      .slice(firstConfirmIdx, lastConfirmIdx + 1)
+      .filter(isDetailGet);
+    expect(
+      getsDuringLoop,
+      `Expected zero detail GETs between confirm-listing calls; wave API sequence: ${waveApiSlice.map((r) => `${r.method} ${r.url}`).join(", ")}`,
+    ).toHaveLength(0);
+    const getsAfterLoop = waveApiSlice.slice(lastConfirmIdx + 1).filter(isDetailGet);
+    expect(
+      getsAfterLoop,
+      `Expected 1 final detail GET after wave completion; wave API sequence: ${waveApiSlice.map((r) => `${r.method} ${r.url}`).join(", ")}`,
+    ).toHaveLength(1);
+
+    // Fresh paranoid_getChainInfo was called before computing expiryHeight.
+    const chainInfoCallsAfter = rpcStub.requests.filter(
+      (r) => r.method === "paranoid_getChainInfo",
+    ).length;
+    expect(chainInfoCallsAfter).toBeGreaterThan(chainInfoCallsBefore);
+
+    // All 3 list_nft intents confirmed on-chain with distinct txids.
+    const waveIntents = rpcStub.submittedIntents
+      .slice(listIntentsBefore)
+      .filter((i) => i.action === "list_nft" && i.collectionId === WAVE_DROP_ID);
+    expect(waveIntents).toHaveLength(3);
+    expect(new Set(waveIntents.map((i) => i.txid)).size).toBe(3);
+
+    // Backend store updated #1, #2, #3 to listed at 2.25 NOID (2250000 micronoid); #4-#6 unchanged.
+    const backendEditions = await dropsStore.getEditions(WAVE_DROP_ID);
+    const bySerial = new Map(backendEditions.map((e) => [e.serial, e]));
+    for (const serial of [1, 2, 3]) {
+      expect(bySerial.get(serial)?.status).toBe("listed");
+      expect(bySerial.get(serial)?.askMicronoid).toBe("2250000");
+    }
+    expect(bySerial.get(4)?.status).toBe("unlisted");
+    expect(bySerial.get(5)?.status).toBe("listed");
+    expect(bySerial.get(5)?.askMicronoid).toBe("1500000");
+    expect(bySerial.get(6)?.status).toBe("sold");
+
+    // Close modal and verify editions transitioned to listed on the page.
+    await page.getByTestId("drop-wave-cancel-btn").click();
+    await expect(waveModal).toBeHidden();
+    for (const serial of [1, 2, 3]) {
+      await expect(
+        page.locator(`[data-testid="drop-edition-card"][data-serial="${serial}"]`),
+      ).toHaveAttribute("data-edition-status", "listed");
+    }
+    await expect(
+      page.locator('[data-testid="drop-edition-card"][data-serial="4"]'),
+    ).toHaveAttribute("data-edition-status", "unlisted");
+    await expect(
+      page.locator('[data-testid="drop-edition-card"][data-serial="5"]'),
+    ).toHaveAttribute("data-edition-status", "listed");
+    await expect(
+      page.locator('[data-testid="drop-edition-card"][data-serial="6"]'),
+    ).toHaveAttribute("data-edition-status", "sold");
+
+    // Screenshot 3: After the wave completes with editions listed (1440x960).
+    await page.locator('[data-testid="drop-edition-card"][data-serial="1"]').scrollIntoViewIfNeeded();
+    await page.waitForTimeout(120);
+    await page.screenshot({
+      path: path.join(E2E_WAVE_ARTIFACT_DIR, "batch-wave-completed.png"),
+      fullPage: false,
+    });
+
+    // Secret hygiene check (neither creator nor wrong wallet secret leaked).
+    const forbiddenSecrets = [
+      rpcStub.fixtureSecretHex.toLowerCase(),
+      WRONG_WALLET_SECRET.toLowerCase(),
+    ];
+    for (const req of appServer.apiRequests) {
+      for (const s of forbiddenSecrets) expect(req.rawBody.toLowerCase()).not.toContain(s);
+    }
+    for (const req of rpcStub.requests) {
+      for (const s of forbiddenSecrets) expect(req.rawBody.toLowerCase()).not.toContain(s);
+    }
+
+    expect(pageErrors).toEqual([]);
+    expect(consoleErrors).toEqual([]);
+  });
+
+  test("distinguishes post-confirm confirm-listing failure with txid, Sync Chain hint, and Close & Sync Chain button", async ({
+    page,
+  }) => {
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    await page.route(/https:\/\/fonts\.(googleapis|gstatic)\.com\//, (route) =>
+      route.fulfill({ status: 200, contentType: "text/css", body: "" }),
+    );
+    await page.route(`**/api/drops/${WAVE_DROP_ID}/confirm-listing`, (route) =>
+      route.fulfill({
+        status: 500,
+        contentType: "application/json",
+        body: JSON.stringify({ error: "Simulated confirm-listing outage" }),
+      }),
+    );
+
+    await page.setViewportSize({ width: 1440, height: 960 });
+    await page.goto(`${appServer.baseUrl}/#/drops/${WAVE_DROP_ID}`, { waitUntil: "networkidle" });
+    await page.getByTestId("drop-creator-token-input").fill(WAVE_CREATOR_TOKEN);
+    await page.getByTestId("drop-creator-token-save-btn").click();
+    await page.getByTestId("drop-wallet-mode").selectOption("spend");
+    await page.getByTestId("drop-secret-input").fill(rpcStub.fixtureSecretHex);
+    await page.getByTestId("drop-unlock-btn").click();
+    await expect(page.getByTestId("drop-wallet-address")).toHaveText(rpcStub.fixtureAddress);
+
+    // Select exactly 1 eligible edition so this test works independently of prior test state.
+    await page.getByTestId("drop-wave-mode").selectOption("count");
+    await page.getByTestId("drop-wave-count").fill("1");
+    await expect(page.getByTestId("drop-wave-preview")).toContainText("1 edition");
+    await expect(page.getByTestId("drop-wave-range-preview")).toContainText(/#[1-4]/);
+
+    const intentsBefore = rpcStub.submittedIntents.length;
+    await page.getByTestId("drop-wave-open-btn").click();
+    const waveModal = page.getByTestId("drop-wave-approval-modal");
+    await expect(waveModal).toBeVisible();
+    await page.getByTestId("drop-wave-confirm-btn").click();
+
+    // Error clearly distinguishes on-chain confirmation vs Launchpad confirm-listing pending.
+    await expect(waveModal).toContainText("confirmed on-chain", { timeout: 90_000 });
+    await expect(waveModal).toContainText("confirm-listing is pending");
+    await expect(waveModal).toContainText("Simulated confirm-listing outage");
+    await expect(waveModal).toContainText("Sync Chain");
+
+    const latestTx = rpcStub.submittedIntents[rpcStub.submittedIntents.length - 1]!;
+    expect(rpcStub.submittedIntents.length).toBe(intentsBefore + 1);
+    await expect(waveModal).toContainText(latestTx.txid);
+
+    // Confirm button becomes "Close & Sync Chain", triggers POST /sync, and closes cleanly without re-broadcasting.
+    const isSyncPost = (r: { method: string; url: string }) =>
+      r.method === "POST" && r.url.split("?")[0] === `/api/drops/${WAVE_DROP_ID}/sync`;
+    const syncCallsBefore = appServer.apiRequests.filter(isSyncPost).length;
+    await expect(page.getByTestId("drop-wave-confirm-btn")).toHaveText("Close & Sync Chain");
+    const syncRespPromise = page.waitForResponse(
+      (res) =>
+        res.request().method() === "POST" &&
+        new URL(res.url()).pathname === `/api/drops/${WAVE_DROP_ID}/sync`,
+    );
+    await page.getByTestId("drop-wave-confirm-btn").click();
+    await expect(waveModal).toBeHidden();
+    const syncResp = await syncRespPromise;
+    expect(syncResp.status()).toBe(200);
+    expect(appServer.apiRequests.filter(isSyncPost).length).toBe(syncCallsBefore + 1);
+    await expect(page.getByTestId("drop-detail-view")).toContainText(
+      "Synced collection and listing state from chain.",
+    );
+    expect(rpcStub.submittedIntents.length).toBe(intentsBefore + 1);
+
+    expect(pageErrors).toEqual([]);
+  });
+});

@@ -7,6 +7,7 @@ import {
   formatNoidCompact,
   isLowerHex64,
   type DropCostBreakdown,
+  type DropEditionStatus,
   type DropSummary,
 } from "@pylon-launchpad/shared";
 
@@ -365,4 +366,215 @@ export function removeCreatorToken(collectionId: string, storage?: Storage): voi
 
 export function listManagedCollectionIds(storage?: Storage): string[] {
   return Object.keys(readTokenMap(storage));
+}
+
+// --- Batch Wave Listing Helpers ---
+
+export type WaveSelectionMode = "count" | "range";
+
+export interface SelectBatchWaveOptions {
+  mode: WaveSelectionMode;
+  /** Number of editions to take in "count" mode. null, undefined, "", or "all" selects all eligible. */
+  count?: number | string | null;
+  /** Inclusive lower serial bound in "range" mode. */
+  startSerial?: number | string | null;
+  /** Inclusive upper serial bound in "range" mode. */
+  endSerial?: number | string | null;
+  /** Include cancelled editions alongside unlisted ones (listed and sold are always excluded). */
+  includeCancelled?: boolean;
+}
+
+export interface BatchWaveSelection<T extends { serial: number; status: DropEditionStatus }> {
+  editions: T[];
+  serials: number[];
+  eligibleCount: number;
+  startSerial: number | null;
+  endSerial: number | null;
+  rangeLabel: string;
+  estimatedSeconds: number;
+  estimatedDuration: string;
+}
+
+const INTEGER_INPUT_RE = /^-?\d+$/;
+
+function parseWaveIntInput(
+  raw: number | string | null | undefined,
+): { kind: "empty" } | { kind: "invalid" } | { kind: "value"; value: number } {
+  if (raw === null || raw === undefined) {
+    return { kind: "empty" };
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (trimmed === "") {
+      return { kind: "empty" };
+    }
+    if (!INTEGER_INPUT_RE.test(trimmed)) {
+      return { kind: "invalid" };
+    }
+    const parsed = Number(trimmed);
+    if (!Number.isSafeInteger(parsed)) {
+      return { kind: "invalid" };
+    }
+    return { kind: "value", value: parsed };
+  }
+  if (typeof raw === "number") {
+    if (!Number.isFinite(raw) || Number.isNaN(raw)) {
+      return { kind: "invalid" };
+    }
+    const floored = Math.floor(raw);
+    if (!Number.isSafeInteger(floored)) {
+      return { kind: "invalid" };
+    }
+    return { kind: "value", value: floored };
+  }
+  return { kind: "invalid" };
+}
+
+export function estimateWaveDurationSeconds(
+  count: number,
+  secondsPerTx: number = ESTIMATED_BLOCK_TIME_SECONDS,
+): number {
+  if (!Number.isFinite(count) || count <= 0 || !Number.isFinite(secondsPerTx) || secondsPerTx <= 0) {
+    return 0;
+  }
+  return Math.round(Math.floor(count) * secondsPerTx);
+}
+
+export function formatWaveDuration(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) {
+    return "0s";
+  }
+  const total = Math.round(seconds);
+  if (total < 60) {
+    return `~${total}s`;
+  }
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) {
+    return mins === 0 ? `~${hours}h` : `~${hours}h ${mins}m`;
+  }
+  return secs === 0 ? `~${mins}m` : `~${mins}m ${secs}s`;
+}
+
+export function formatSerialRanges(serials: readonly number[]): string {
+  if (serials.length === 0) return "None";
+  const sortedUnique = [...new Set(serials.filter((s) => Number.isSafeInteger(s) && s >= 1))].sort(
+    (a, b) => a - b,
+  );
+  if (sortedUnique.length === 0) return "None";
+
+  const runs: Array<{ start: number; end: number }> = [];
+  for (const serial of sortedUnique) {
+    const last = runs[runs.length - 1];
+    if (last && serial === last.end + 1) {
+      last.end = serial;
+    } else {
+      runs.push({ start: serial, end: serial });
+    }
+  }
+
+  const formatted = runs.map((r) => (r.start === r.end ? `#${r.start}` : `#${r.start}–#${r.end}`));
+  if (formatted.length <= 3) {
+    return formatted.join(", ");
+  }
+  return `${formatted.slice(0, 3).join(", ")}, +${formatted.length - 3} more`;
+}
+
+export function selectBatchWaveEditions<T extends { serial: number; status: DropEditionStatus }>(
+  editions: readonly T[],
+  options: SelectBatchWaveOptions,
+): BatchWaveSelection<T> {
+  const includeCancelled = Boolean(options.includeCancelled);
+  const seen = new Set<number>();
+  const eligible: T[] = [];
+
+  for (const edition of editions) {
+    if (!Number.isSafeInteger(edition.serial) || edition.serial < 1) {
+      continue;
+    }
+    if (edition.status !== "unlisted" && !(includeCancelled && edition.status === "cancelled")) {
+      continue;
+    }
+    if (seen.has(edition.serial)) {
+      continue;
+    }
+    seen.add(edition.serial);
+    eligible.push(edition);
+  }
+
+  eligible.sort((a, b) => a.serial - b.serial);
+
+  let selected: T[] = [];
+  if (options.mode === "range") {
+    const startParsed = parseWaveIntInput(options.startSerial);
+    const endParsed = parseWaveIntInput(options.endSerial);
+    if (startParsed.kind === "invalid" || endParsed.kind === "invalid") {
+      selected = [];
+    } else {
+      const startBound = startParsed.kind === "empty" ? 1 : Math.max(1, startParsed.value);
+      const endBound = endParsed.kind === "empty" ? Number.POSITIVE_INFINITY : endParsed.value;
+      if (endBound < 1 || startBound > endBound) {
+        selected = [];
+      } else {
+        selected = eligible.filter((ed) => ed.serial >= startBound && ed.serial <= endBound);
+      }
+    }
+  } else {
+    const isAllKeyword =
+      typeof options.count === "string" && options.count.trim().toLowerCase() === "all";
+    if (isAllKeyword) {
+      selected = eligible;
+    } else {
+      const countParsed = parseWaveIntInput(options.count);
+      if (countParsed.kind === "empty") {
+        selected = eligible;
+      } else if (countParsed.kind === "invalid" || countParsed.value <= 0) {
+        selected = [];
+      } else {
+        selected = eligible.slice(0, countParsed.value);
+      }
+    }
+  }
+
+  const serials = selected.map((ed) => ed.serial);
+  const estimatedSeconds = estimateWaveDurationSeconds(serials.length);
+  return {
+    editions: selected,
+    serials,
+    eligibleCount: eligible.length,
+    startSerial: serials[0] ?? null,
+    endSerial: serials[serials.length - 1] ?? null,
+    rangeLabel: formatSerialRanges(serials),
+    estimatedSeconds,
+    estimatedDuration: formatWaveDuration(estimatedSeconds),
+  };
+}
+
+export function extractPositiveChainHeight(raw: unknown): number | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return null;
+  }
+  const obj = raw as Record<string, unknown>;
+  const candidate = obj.height ?? obj.block_height ?? obj.blocks;
+  if (typeof candidate === "number") {
+    return Number.isSafeInteger(candidate) && candidate > 0 ? candidate : null;
+  }
+  if (typeof candidate === "string") {
+    const trimmed = candidate.trim();
+    if (!/^[1-9]\d*$/.test(trimmed)) return null;
+    const parsed = Number(trimmed);
+    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : null;
+  }
+  return null;
+}
+
+export function isCreatorWalletMatch(
+  walletAddress: string | null | undefined,
+  creatorAddress: string | null | undefined,
+): boolean {
+  if (!walletAddress || !creatorAddress) return false;
+  const w = walletAddress.trim().toLowerCase();
+  const c = creatorAddress.trim().toLowerCase();
+  return w.length > 0 && w === c;
 }

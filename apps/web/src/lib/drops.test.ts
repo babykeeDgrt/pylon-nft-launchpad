@@ -10,17 +10,23 @@ import {
   computeDropProgressPct,
   CREATOR_TOKENS_STORAGE_KEY,
   datetimeLocalUtcToIso,
+  estimateWaveDurationSeconds,
+  extractPositiveChainHeight,
   formatDropPriceLabel,
   formatDropPriceShort,
+  formatSerialRanges,
+  formatWaveDuration,
   getAdjustedNowMs,
   getCreatorToken,
   getDropCostSummary,
   getDropCountdownInfo,
   getDropEffectivePriceMicronoid,
+  isCreatorWalletMatch,
   isFreeMintPrice,
   isoToDatetimeLocalValue,
   listManagedCollectionIds,
   removeCreatorToken,
+  selectBatchWaveEditions,
   setCreatorToken,
 } from "./drops";
 
@@ -238,5 +244,153 @@ describe("drops frontend helpers", () => {
       collectionId: id,
     });
     expect(formatLaunchpadHash({ stage: "drops", collectionId: id })).toBe(`#/drops/${id}`);
+  });
+
+  it("selects batch wave editions sorted ascending with cancelled toggle, deduplication, and edge cases", () => {
+    const sample = [
+      { serial: 5, status: "unlisted" as const },
+      { serial: 2, status: "listed" as const },
+      { serial: 4, status: "cancelled" as const },
+      { serial: 1, status: "unlisted" as const },
+      { serial: 3, status: "sold" as const },
+      { serial: 5, status: "unlisted" as const }, // duplicate
+      { serial: 6, status: "unlisted" as const },
+      { serial: 0, status: "unlisted" as const }, // invalid serial
+    ];
+
+    const defaultWave = selectBatchWaveEditions(sample, { mode: "count", count: 2 });
+    expect(defaultWave.serials).toEqual([1, 5]);
+    expect(defaultWave.eligibleCount).toBe(3);
+    expect(defaultWave.startSerial).toBe(1);
+    expect(defaultWave.endSerial).toBe(5);
+    expect(defaultWave.rangeLabel).toBe("#1, #5");
+    expect(defaultWave.estimatedSeconds).toBe(20);
+    expect(defaultWave.estimatedDuration).toBe("~20s");
+
+    const allWithCancelled = selectBatchWaveEditions(sample, {
+      mode: "count",
+      count: "all",
+      includeCancelled: true,
+    });
+    expect(allWithCancelled.serials).toEqual([1, 4, 5, 6]);
+    expect(allWithCancelled.eligibleCount).toBe(4);
+    expect(allWithCancelled.rangeLabel).toBe("#1, #4–#6");
+
+    const emptyCount = selectBatchWaveEditions(sample, { mode: "count", count: "" });
+    expect(emptyCount.serials).toEqual([1, 5, 6]);
+
+    // 0, negative, NaN, and malformed inputs yield empty selection safely
+    expect(selectBatchWaveEditions(sample, { mode: "count", count: 0 }).serials).toEqual([]);
+    expect(selectBatchWaveEditions(sample, { mode: "count", count: -5 }).serials).toEqual([]);
+    expect(selectBatchWaveEditions(sample, { mode: "count", count: Number.NaN }).serials).toEqual([]);
+    expect(selectBatchWaveEditions(sample, { mode: "count", count: "10abc" }).serials).toEqual([]);
+    expect(selectBatchWaveEditions([], { mode: "count", count: 10 }).serials).toEqual([]);
+  });
+
+  it("handles batch wave serial range mode and range clamping edge cases", () => {
+    const sample = [
+      { serial: 1, status: "unlisted" as const },
+      { serial: 2, status: "unlisted" as const },
+      { serial: 3, status: "cancelled" as const },
+      { serial: 4, status: "listed" as const },
+      { serial: 5, status: "unlisted" as const },
+      { serial: 8, status: "unlisted" as const },
+    ];
+
+    expect(
+      selectBatchWaveEditions(sample, {
+        mode: "range",
+        startSerial: 2,
+        endSerial: 6,
+      }).serials,
+    ).toEqual([2, 5]);
+
+    expect(
+      selectBatchWaveEditions(sample, {
+        mode: "range",
+        startSerial: 2,
+        endSerial: 6,
+        includeCancelled: true,
+      }).serials,
+    ).toEqual([2, 3, 5]);
+
+    // Clamp 0 or negative startSerial to 1; open-ended bounds work
+    expect(
+      selectBatchWaveEditions(sample, {
+        mode: "range",
+        startSerial: 0,
+        endSerial: 5,
+      }).serials,
+    ).toEqual([1, 2, 5]);
+
+    expect(
+      selectBatchWaveEditions(sample, {
+        mode: "range",
+        startSerial: -3,
+        endSerial: "",
+      }).serials,
+    ).toEqual([1, 2, 5, 8]);
+
+    expect(
+      selectBatchWaveEditions(sample, {
+        mode: "range",
+        startSerial: "",
+        endSerial: 2,
+      }).serials,
+    ).toEqual([1, 2]);
+
+    // Reversed range, non-positive endSerial, or invalid values return empty
+    expect(
+      selectBatchWaveEditions(sample, { mode: "range", startSerial: 6, endSerial: 2 }).serials,
+    ).toEqual([]);
+    expect(
+      selectBatchWaveEditions(sample, { mode: "range", startSerial: 1, endSerial: 0 }).serials,
+    ).toEqual([]);
+    expect(
+      selectBatchWaveEditions(sample, { mode: "range", startSerial: Number.NaN, endSerial: 5 })
+        .serials,
+    ).toEqual([]);
+    expect(
+      selectBatchWaveEditions(sample, { mode: "range", startSerial: "1", endSerial: "bad" }).serials,
+    ).toEqual([]);
+  });
+
+  it("formats wave ETA durations and serial ranges compactly", () => {
+    expect(estimateWaveDurationSeconds(0)).toBe(0);
+    expect(estimateWaveDurationSeconds(-3)).toBe(0);
+    expect(estimateWaveDurationSeconds(Number.NaN)).toBe(0);
+    expect(estimateWaveDurationSeconds(12)).toBe(120);
+    expect(estimateWaveDurationSeconds(50)).toBe(500);
+
+    expect(formatWaveDuration(0)).toBe("0s");
+    expect(formatWaveDuration(-10)).toBe("0s");
+    expect(formatWaveDuration(30)).toBe("~30s");
+    expect(formatWaveDuration(100)).toBe("~1m 40s");
+    expect(formatWaveDuration(120)).toBe("~2m");
+    expect(formatWaveDuration(500)).toBe("~8m 20s");
+    expect(formatWaveDuration(3600)).toBe("~1h");
+    expect(formatWaveDuration(3720)).toBe("~1h 2m");
+
+    expect(formatSerialRanges([])).toBe("None");
+    expect(formatSerialRanges([7])).toBe("#7");
+    expect(formatSerialRanges([1, 2, 3, 4])).toBe("#1–#4");
+    expect(formatSerialRanges([1, 2, 4, 6, 7, 9, 11])).toBe("#1–#2, #4, #6–#7, +2 more");
+  });
+
+  it("validates positive chain heights and case-insensitive creator wallet match", () => {
+    expect(extractPositiveChainHeight({ height: 280_100 })).toBe(280_100);
+    expect(extractPositiveChainHeight({ block_height: "42" })).toBe(42);
+    expect(extractPositiveChainHeight({ blocks: 99 })).toBe(99);
+    expect(extractPositiveChainHeight({ height: 0 })).toBeNull();
+    expect(extractPositiveChainHeight({ height: -5 })).toBeNull();
+    expect(extractPositiveChainHeight({ height: Number.NaN })).toBeNull();
+    expect(extractPositiveChainHeight({ height: "0" })).toBeNull();
+    expect(extractPositiveChainHeight({ height: 12.5 })).toBeNull();
+    expect(extractPositiveChainHeight(null)).toBeNull();
+
+    expect(isCreatorWalletMatch("o1Alice123", "o1alice123")).toBe(true);
+    expect(isCreatorWalletMatch("o1bob", "o1alice123")).toBe(false);
+    expect(isCreatorWalletMatch("", "o1alice123")).toBe(false);
+    expect(isCreatorWalletMatch(null, "o1alice123")).toBe(false);
   });
 });

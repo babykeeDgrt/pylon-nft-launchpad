@@ -2,6 +2,7 @@
   import { onDestroy, onMount } from "svelte";
   import {
     deriveDropPhase,
+    ESTIMATED_BLOCK_TIME_SECONDS,
     formatLaunchpadHash,
     formatNoidCompact,
     NFT_BATCH_LIMIT,
@@ -38,6 +39,7 @@
     computeClockOffsetMs,
     computeDropProgressPct,
     datetimeLocalUtcToIso,
+    extractPositiveChainHeight,
     formatDropPriceLabel,
     formatDropPriceShort,
     formatShortAddress,
@@ -46,10 +48,13 @@
     getDropCostSummary,
     getDropCountdownInfo,
     getDropEffectivePriceMicronoid,
+    isCreatorWalletMatch,
     isFreeMintPrice,
     isoToDatetimeLocalValue,
     removeCreatorToken,
+    selectBatchWaveEditions,
     setCreatorToken,
+    type WaveSelectionMode,
   } from "../lib/drops";
   import {
     canonicalNativeRequest,
@@ -79,6 +84,15 @@
 
   const NOIDNT21_HEX_PREFIX = "4e4f49444e543231";
   const NOIDTO21_HEX_PREFIX = "4e4f4944544f3231";
+
+  class PostBroadcastIntentError extends Error {
+    readonly txid: string;
+    constructor(message: string, txid: string) {
+      super(message);
+      this.name = "PostBroadcastIntentError";
+      this.txid = txid;
+    }
+  }
 
   let detail = $state<DropDetailResponse | null>(null);
   let loading = $state(true);
@@ -164,6 +178,43 @@
   let allowlistLoading = $state(false);
   let listExpiryOffset = $state(20_000);
   let creatorActionBusy = $state<number | null>(null);
+
+  // Batch Wave Listing state
+  interface WaveExecutionSnapshot {
+    collectionName: string;
+    creatorAddress: string;
+    serials: number[];
+    rangeLabel: string;
+    askMicronoid: string;
+    expiryOffset: number;
+    estimatedDuration: string;
+  }
+
+  let waveMode = $state<WaveSelectionMode>("count");
+  let waveCount = $state("10");
+  let waveStartSerial = $state("");
+  let waveEndSerial = $state("");
+  let waveIncludeCancelled = $state(false);
+  let wavePriceNoid = $state("");
+  let wavePriceInitializedFor = $state<string | null>(null);
+  let waveActionError = $state<string | null>(null);
+
+  let waveModalOpen = $state(false);
+  let waveModalDone = $state(false);
+  let waveModalStatus = $state<string | null>(null);
+  let waveDoneTitle = $state("Wave listing confirmed!");
+  let waveDoneLines = $state<string[]>([]);
+  let waveProgress = $state<string[]>([]);
+  let waveError = $state<string | null>(null);
+  let waveFailedPostConfirm = $state(false);
+  let waveFailedSerial = $state<number | null>(null);
+  let waveActiveStage = $state<"idle" | "height" | "listing" | "done" | "stopped" | "error">("idle");
+  let waveCurrentSerial = $state<number | null>(null);
+  let waveConfirmedSerials = $state<number[]>([]);
+  let waveResolvedExpiryHeight = $state<number | null>(null);
+  let waveSnapshot = $state<WaveExecutionSnapshot | null>(null);
+  let isWaveRunning = $state(false);
+  let waveStopRequested = $state(false);
 
   let copiedShare = $state(false);
   let destroyed = false;
@@ -428,6 +479,184 @@
     allowlistText.trim() ? parseAllowlistText(allowlistText) : null,
   );
 
+  let waveSelection = $derived(
+    selectBatchWaveEditions(detail?.editions ?? [], {
+      mode: waveMode,
+      count: waveMode === "count" ? waveCount : null,
+      startSerial: waveMode === "range" ? waveStartSerial : null,
+      endSerial: waveMode === "range" ? waveEndSerial : null,
+      includeCancelled: waveIncludeCancelled,
+    }),
+  );
+
+  let wavePriceState = $derived.by<{ ok: true; micronoid: string } | { ok: false; error: string }>(() => {
+    const trimmed = wavePriceNoid.trim();
+    if (!trimmed) {
+      if (drop) return { ok: true, micronoid: drop.mintPriceMicronoid };
+      return { ok: false, error: "Enter a positive ask price in NOID." };
+    }
+    try {
+      return { ok: true, micronoid: parseNoidToMicronoid(trimmed) };
+    } catch (err: unknown) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "Enter a valid NOID ask price.",
+      };
+    }
+  });
+
+  let waveWalletMismatch = $derived(
+    Boolean(wallet && drop && !isCreatorWalletMatch(wallet.address, drop.creatorAddress)),
+  );
+
+  let waveHasUnsavedSettingsPriceDiff = $derived.by(() => {
+    if (!drop) return false;
+    const draft = editPriceNoid.trim();
+    if (!draft) return false;
+    try {
+      return parseNoidToMicronoid(draft) !== drop.mintPriceMicronoid;
+    } catch {
+      return true;
+    }
+  });
+
+  let waveModalRows = $derived.by<TxApprovalRow[]>(() => {
+    const snap = waveSnapshot;
+    if (!snap) return [];
+    const previewBaseHeight =
+      detail?.currentHeight && detail.currentHeight > 0 ? detail.currentHeight : null;
+    const expiryValue =
+      waveResolvedExpiryHeight !== null
+        ? `#${waveResolvedExpiryHeight.toLocaleString("en-US")} (+${snap.expiryOffset} blocks)`
+        : previewBaseHeight !== null
+          ? `~#${(previewBaseHeight + snap.expiryOffset).toLocaleString("en-US")} (+${snap.expiryOffset} blocks, refreshed on confirm)`
+          : `Fetched on confirm (+${snap.expiryOffset} blocks)`;
+
+    return [
+      { label: "Collection", value: snap.collectionName },
+      {
+        label: "Wave target",
+        value: `${snap.serials.length} edition${snap.serials.length === 1 ? "" : "s"} (${snap.rangeLabel})`,
+        mono: true,
+      },
+      {
+        label: "Ask price per edition",
+        value: formatDropPriceLabel(snap.askMicronoid),
+        mono: true,
+      },
+      {
+        label: "Target expiry height",
+        value: expiryValue,
+        mono: true,
+      },
+      {
+        label: "Creator wallet",
+        value: formatShortAddress(snap.creatorAddress),
+        mono: true,
+        title: snap.creatorAddress,
+      },
+      {
+        label: "Estimated time",
+        value: `${snap.estimatedDuration} (~${ESTIMATED_BLOCK_TIME_SECONDS}s/tx)`,
+        emphasis: true,
+      },
+    ];
+  });
+
+  let waveModalSteps = $derived.by<TxApprovalStep[]>(() => {
+    const snap = waveSnapshot;
+    if (!snap) return [];
+    const heightState: TxApprovalStep["state"] =
+      waveActiveStage === "idle"
+        ? "pending"
+        : waveActiveStage === "height"
+          ? "active"
+          : waveActiveStage === "error" && waveResolvedExpiryHeight === null
+            ? "error"
+            : "done";
+
+    const steps: TxApprovalStep[] = [
+      {
+        label: "Fetch fresh chain height",
+        detail:
+          waveResolvedExpiryHeight !== null
+            ? `Expiry height locked at #${waveResolvedExpiryHeight.toLocaleString("en-US")}`
+            : "Validates current block height before listing",
+        state: heightState,
+      },
+    ];
+
+    if (snap.serials.length <= 6) {
+      for (const serial of snap.serials) {
+        const isConfirmed = waveConfirmedSerials.includes(serial);
+        const isCurrent = waveCurrentSerial === serial;
+        const isFailed = waveActiveStage === "error" && waveFailedSerial === serial;
+        const state: TxApprovalStep["state"] = isConfirmed
+          ? "done"
+          : isFailed
+            ? "error"
+            : waveActiveStage === "listing" && isCurrent
+              ? "active"
+              : waveActiveStage === "done"
+                ? "done"
+                : "pending";
+        steps.push({
+          label: `List Edition #${serial}`,
+          detail: isConfirmed
+            ? "Listed & confirmed"
+            : isFailed
+              ? waveFailedPostConfirm
+                ? "Broadcast/confirmed — Sync Chain needed"
+                : "Failed before broadcast"
+              : waveActiveStage === "listing" && isCurrent
+                ? "Proving & confirming list_nft…"
+                : waveActiveStage === "stopped"
+                  ? "Skipped (wave stopped)"
+                  : "1 list_nft transaction",
+          state,
+        });
+      }
+    } else {
+      const batchState: TxApprovalStep["state"] =
+        waveActiveStage === "done"
+          ? "done"
+          : waveActiveStage === "error" && waveResolvedExpiryHeight !== null
+            ? "error"
+            : waveActiveStage === "listing"
+              ? "active"
+              : "pending";
+      const progressDetail =
+        waveActiveStage === "listing" && waveCurrentSerial !== null
+          ? `Currently Edition #${waveCurrentSerial} · ${waveConfirmedSerials.length}/${snap.serials.length} listed`
+          : waveActiveStage === "error"
+            ? `${waveConfirmedSerials.length}/${snap.serials.length} listed before stopping`
+            : waveActiveStage === "stopped"
+              ? `${waveConfirmedSerials.length}/${snap.serials.length} listed (stopped cleanly)`
+              : `Sequential proving & confirmation (${waveConfirmedSerials.length}/${snap.serials.length})`;
+      steps.push({
+        label: `List ${snap.serials.length} editions sequentially`,
+        detail: progressDetail,
+        state: batchState,
+      });
+    }
+
+    return steps;
+  });
+
+  let waveModalNote = $derived(
+    "Each Parano1d list_nft transaction lists 1 serial sequentially. Zero-knowledge proofs run locally in your browser Web Worker. Use Stop after current tx to halt cleanly between editions.",
+  );
+
+  let waveModalConfirmLabel = $derived.by(() => {
+    const snap = waveSnapshot;
+    if (!snap) return "Start Wave Listing";
+    if (waveError && waveConfirmedSerials.length > 0 && !waveFailedPostConfirm) {
+      const remaining = snap.serials.filter((s) => !waveConfirmedSerials.includes(s)).length;
+      return `Resume Remaining (${remaining})`;
+    }
+    return `Prove & List (${snap.serials.length})`;
+  });
+
   let soldPct = $derived(
     drop ? computeDropProgressPct(drop.soldCount, drop.totalSupply) : 0,
   );
@@ -520,6 +749,53 @@
     editPublished = d.published;
   }
 
+  function syncWavePriceFromDrop(d: DropDetailResponse["drop"], force = false): void {
+    if (force || wavePriceInitializedFor !== d.collectionId) {
+      wavePriceNoid = formatNoidCompact(d.mintPriceMicronoid);
+      wavePriceInitializedFor = d.collectionId;
+    }
+  }
+
+  function applyLocalEditionUpdate(
+    updatedDrop: DropDetailResponse["drop"],
+    updatedEdition: DropEditionRecord,
+  ): void {
+    if (!detail) return;
+    detail = {
+      ...detail,
+      drop: updatedDrop,
+      editions: detail.editions.map((ed) =>
+        ed.serial === updatedEdition.serial ? updatedEdition : ed,
+      ),
+    };
+  }
+
+  async function fetchFreshChainHeight(): Promise<number> {
+    const info = await callRpcOrThrow<Record<string, unknown>>("paranoid_getChainInfo", []);
+    const height = extractPositiveChainHeight(info);
+    if (height === null) {
+      throw new Error(
+        "Could not determine a valid chain height from paranoid_getChainInfo. Aborting to avoid an invalid listing expiry height.",
+      );
+    }
+    return height;
+  }
+
+  function assertCreatorWalletUnlocked(): { address: string } {
+    if (!creatorToken || !drop) {
+      throw new Error("Unlock Creator Manager with your creator management token first.");
+    }
+    if (!wallet) {
+      throw new Error("Unlock the creator wallet in the wallet panel first.");
+    }
+    if (!isCreatorWalletMatch(wallet.address, drop.creatorAddress)) {
+      throw new Error(
+        `Unlocked wallet (${formatShortAddress(wallet.address)}) does not match this collection's creator wallet (${formatShortAddress(drop.creatorAddress)}).`,
+      );
+    }
+    return wallet;
+  }
+
   async function loadDetail(checkAddr?: string, updateForm = false): Promise<void> {
     if (!detail) loading = true;
     errorMessage = null;
@@ -548,6 +824,7 @@
       if (updateForm || !managerOpen) {
         hydrateManagerFields(res.drop);
       }
+      syncWavePriceFromDrop(res.drop, false);
     } catch (err: unknown) {
       if (destroyed) return;
       errorMessage = err instanceof Error ? err.message : "Failed to load drop details.";
@@ -646,16 +923,21 @@
     stepKind: "list_nft";
     label: string;
     onRetry?: (message: string) => void;
+    onStatus?: (message: string) => void;
   }): Promise<{ txid: string; receiptHex: string }> {
     const auth = walletStore.getWalletAuthParams();
     if (!auth) throw new Error("Unlock your wallet first.");
     const prover = await getProverClient();
     const maxTipRetries = 3;
+    const maxConfirmPolls = 60;
+    const confirmPollIntervalMs = 1500;
 
     try {
       return await walletStore.withProving(`Proving ${params.label}…`, async () => {
         for (let attempt = 0; attempt <= maxTipRetries; attempt += 1) {
+          let broadcastTxid: string | null = null;
           try {
+            params.onStatus?.(`Preparing ${params.label}…`);
             const canonical = canonicalNativeRequest(params.request);
             const plan = await callRpcOrThrow<NativeClientPlan>("paranoid_prepareNativeIntent", [
               auth.address,
@@ -663,6 +945,7 @@
               null,
             ]);
             const operationPlan = toProverOperationPlan(plan);
+            params.onStatus?.(`Proving ${params.label} in Web Worker…`);
             const proved =
               auth.mode === "master"
                 ? await prover.proveNativeIntentFromMaster(
@@ -678,12 +961,18 @@
               throw new Error("Prover returned invalid intent magic.");
             }
 
+            params.onStatus?.(`Broadcasting ${params.label}…`);
             const txid = await callRpcOrThrow<string>("paranoid_submitTxIntent", [intentHex]);
+            broadcastTxid = txid;
+
             let confirmedTx: Record<string, unknown> | null = null;
-            for (let poll = 0; poll < 20; poll += 1) {
+            for (let poll = 0; poll < maxConfirmPolls; poll += 1) {
               if (poll > 0) {
-                await new Promise((resolve) => setTimeout(resolve, 1200));
+                await new Promise((resolve) => setTimeout(resolve, confirmPollIntervalMs));
               }
+              params.onStatus?.(
+                `Waiting for on-chain confirmation for ${params.label} (${poll + 1}/${maxConfirmPolls})…`,
+              );
               const tx = await callRpcOrThrow<Record<string, unknown> | null>("paranoid_getTx", [txid]);
               if (
                 tx &&
@@ -698,24 +987,48 @@
             }
 
             if (!confirmedTx) {
-              throw new Error(`${params.label}: tx ${txid} not confirmed in time.`);
+              throw new PostBroadcastIntentError(
+                `${params.label}: broadcast as tx ${txid}, but confirmation timed out after ${Math.round((maxConfirmPolls * confirmPollIntervalMs) / 1000)}s. Check the chain and run "Sync Chain" before retrying.`,
+                txid,
+              );
             }
 
-            const receipt = await constructAndVerifyReceipt({
-              txid,
-              stepKind: params.stepKind,
-              metadataHashes: [],
-              authorizedIntentBytes: hexToBytes(intentHex),
-              prover: {
-                buildReceipt: prover.buildReceipt.bind(prover),
-                headerFromRpc: prover.headerFromRpc.bind(prover),
-              },
-              callRpcFn: (method, p) => callRpcOrThrow(method, p),
-              prefetchedTx: confirmedTx as unknown as (TxInfo & { receipt_hex?: string }),
-            });
+            params.onStatus?.(`Verifying receipt for ${params.label}…`);
+            let receipt;
+            try {
+              receipt = await constructAndVerifyReceipt({
+                txid,
+                stepKind: params.stepKind,
+                metadataHashes: [],
+                authorizedIntentBytes: hexToBytes(intentHex),
+                prover: {
+                  buildReceipt: prover.buildReceipt.bind(prover),
+                  headerFromRpc: prover.headerFromRpc.bind(prover),
+                },
+                callRpcFn: (method, p) => callRpcOrThrow(method, p),
+                prefetchedTx: confirmedTx as unknown as (TxInfo & { receipt_hex?: string }),
+              });
+            } catch (receiptErr: unknown) {
+              const receiptMsg =
+                receiptErr instanceof Error ? receiptErr.message : String(receiptErr);
+              throw new PostBroadcastIntentError(
+                `${params.label}: confirmed on-chain (tx ${txid}), but receipt verification failed: ${receiptMsg}. Run "Sync Chain" to reconcile.`,
+                txid,
+              );
+            }
 
             return { txid, receiptHex: receipt.receiptHex };
           } catch (err: unknown) {
+            if (err instanceof PostBroadcastIntentError) {
+              throw err;
+            }
+            if (broadcastTxid !== null) {
+              const detailMsg = err instanceof Error ? err.message : String(err);
+              throw new PostBroadcastIntentError(
+                `${params.label}: broadcast as tx ${broadcastTxid}, but checking confirmation failed: ${detailMsg}. Check the chain and run "Sync Chain" before retrying.`,
+                broadcastTxid,
+              );
+            }
             const isTipChanged =
               err instanceof RpcClientError && err.classified.kind === "tip_changed";
             if (isTipChanged && attempt < maxTipRetries) {
@@ -995,6 +1308,9 @@
         creatorToken,
       );
       await loadDetail(undefined, true);
+      if (detail?.drop) {
+        syncWavePriceFromDrop(detail.drop, true);
+      }
       statusBanner = { tone: "ok", text: "Updated drop settings." };
     } catch (err: unknown) {
       statusBanner = {
@@ -1058,23 +1374,291 @@
     }
   }
 
+  function setWavePreset(preset: "10" | "25" | "50" | "all"): void {
+    waveMode = "count";
+    waveCount = preset;
+    waveActionError = null;
+  }
+
+  function handleOpenWaveModal(): void {
+    if (isWaveRunning || creatorActionBusy !== null) return;
+    waveActionError = null;
+    statusBanner = null;
+
+    try {
+      const creatorWallet = assertCreatorWalletUnlocked();
+      if (!drop) return;
+      if (waveSelection.serials.length === 0) {
+        throw new Error("No eligible editions match the current wave selection.");
+      }
+      if (!wavePriceState.ok) {
+        throw new Error(wavePriceState.error);
+      }
+      const offset = Math.max(10, Math.floor(Number(listExpiryOffset) || 20_000));
+      waveSnapshot = {
+        collectionName: drop.name,
+        creatorAddress: creatorWallet.address,
+        serials: [...waveSelection.serials],
+        rangeLabel: waveSelection.rangeLabel,
+        askMicronoid: wavePriceState.micronoid,
+        expiryOffset: offset,
+        estimatedDuration: waveSelection.estimatedDuration,
+      };
+      waveModalDone = false;
+      waveDoneTitle = "Wave listing confirmed!";
+      waveDoneLines = [];
+      waveProgress = [];
+      waveError = null;
+      waveFailedPostConfirm = false;
+      waveFailedSerial = null;
+      waveModalStatus = null;
+      waveActiveStage = "idle";
+      waveCurrentSerial = null;
+      waveConfirmedSerials = [];
+      waveResolvedExpiryHeight = null;
+      waveStopRequested = false;
+      waveModalOpen = true;
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Cannot start batch wave listing.";
+      waveActionError = msg;
+      statusBanner = { tone: "err", text: msg };
+    }
+  }
+
+  function handleCloseWaveModal(): void {
+    if (isWaveRunning) return;
+    waveModalOpen = false;
+    waveModalDone = false;
+    waveError = null;
+    waveFailedPostConfirm = false;
+    waveFailedSerial = null;
+    waveModalStatus = null;
+    waveActiveStage = "idle";
+    waveCurrentSerial = null;
+    waveConfirmedSerials = [];
+    waveResolvedExpiryHeight = null;
+    waveSnapshot = null;
+  }
+
+  function handleStopWave(): void {
+    if (!isWaveRunning || waveStopRequested) return;
+    waveStopRequested = true;
+    waveModalStatus = "Stop requested — finishing current transaction cleanly…";
+    waveProgress = [...waveProgress, "Stop requested — will halt after current transaction finishes."];
+  }
+
+  async function handleExecuteWave(): Promise<void> {
+    if (isWaveRunning || creatorActionBusy !== null) return;
+    const snap = waveSnapshot;
+    if (!snap) return;
+    if (waveFailedPostConfirm) {
+      waveError =
+        "The previous edition was already broadcast or confirmed on-chain. Close this dialog and run \"Sync Chain\" before starting another wave.";
+      return;
+    }
+
+    try {
+      assertCreatorWalletUnlocked();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Creator wallet check failed.";
+      waveError = msg;
+      statusBanner = { tone: "err", text: msg };
+      return;
+    }
+
+    if (!creatorToken) return;
+
+    const alreadyConfirmedSet = new Set(waveConfirmedSerials);
+    const pendingSerials = snap.serials.filter((s) => !alreadyConfirmedSet.has(s));
+    if (pendingSerials.length === 0) return;
+
+    isWaveRunning = true;
+    waveStopRequested = false;
+    waveError = null;
+    waveFailedPostConfirm = false;
+    waveFailedSerial = null;
+    waveModalDone = false;
+    waveActiveStage = "height";
+    waveModalStatus = "Fetching fresh chain height…";
+    if (waveConfirmedSerials.length === 0) {
+      waveProgress = ["Fetching fresh chain height from paranoid_getChainInfo…"];
+    } else {
+      waveProgress = [
+        ...waveProgress,
+        `Resuming wave with ${pendingSerials.length} remaining edition(s)…`,
+      ];
+    }
+    statusBanner = null;
+
+    let attemptedAny = false;
+    let stoppedEarly = false;
+    const confirmedLines = [...waveDoneLines];
+    const totalCount = snap.serials.length;
+
+    try {
+      const freshHeight = await fetchFreshChainHeight();
+      const expiryHeight = freshHeight + snap.expiryOffset;
+      waveResolvedExpiryHeight = expiryHeight;
+      waveProgress = [
+        ...waveProgress,
+        `Fresh height #${freshHeight.toLocaleString("en-US")} → expiry height #${expiryHeight.toLocaleString("en-US")}.`,
+      ];
+
+      waveActiveStage = "listing";
+      for (let i = 0; i < pendingSerials.length; i += 1) {
+        if (waveStopRequested) {
+          stoppedEarly = true;
+          break;
+        }
+        const serial = pendingSerials[i]!;
+        const overallIdx = waveConfirmedSerials.length + 1;
+        waveCurrentSerial = serial;
+        waveModalStatus = `Listing Edition #${serial} (${overallIdx}/${totalCount})…`;
+        waveProgress = [
+          ...waveProgress,
+          `Listing Edition #${serial} (${overallIdx}/${totalCount})…`,
+        ];
+        attemptedAny = true;
+
+        let txid: string;
+        let receiptHex: string;
+        try {
+          const submitted = await submitNativeIntentWithRetry({
+            request: {
+              action: "list_nft",
+              collection_id: collectionId,
+              serial: String(serial),
+              ask_micronoid: snap.askMicronoid,
+              expiry_height: expiryHeight,
+            },
+            stepKind: "list_nft",
+            label: `List #${serial}`,
+            onRetry: (msg) => {
+              waveProgress = [...waveProgress, msg];
+              waveModalStatus = msg;
+            },
+            onStatus: (msg) => {
+              if (!waveStopRequested) {
+                waveModalStatus = msg;
+              }
+            },
+          });
+          txid = submitted.txid;
+          receiptHex = submitted.receiptHex;
+        } catch (submitErr: unknown) {
+          waveFailedSerial = serial;
+          waveFailedPostConfirm = submitErr instanceof PostBroadcastIntentError;
+          throw submitErr;
+        }
+
+        waveModalStatus = `Confirming Edition #${serial} on Launchpad…`;
+        let confirmRes: { drop: DropDetailResponse["drop"]; edition: DropEditionRecord };
+        try {
+          confirmRes = await confirmDropListingChange(
+            collectionId,
+            {
+              action: "list",
+              serial,
+              txid,
+              receiptHex,
+              askMicronoid: snap.askMicronoid,
+              expiryHeight,
+            },
+            creatorToken,
+          );
+        } catch (confirmErr: unknown) {
+          const confirmMsg = confirmErr instanceof Error ? confirmErr.message : String(confirmErr);
+          waveFailedSerial = serial;
+          waveFailedPostConfirm = true;
+          throw new Error(
+            `Edition #${serial} confirmed on-chain (tx ${txid}), but Launchpad confirm-listing is pending: ${confirmMsg}. Run "Sync Chain" to reconcile.`,
+          );
+        }
+
+        applyLocalEditionUpdate(confirmRes.drop, confirmRes.edition);
+        waveConfirmedSerials = [...waveConfirmedSerials, serial];
+        confirmedLines.push(`Edition #${serial} · tx ${txid}`);
+        waveDoneLines = [...confirmedLines];
+        waveProgress = [
+          ...waveProgress,
+          `Listed Edition #${serial} (${waveConfirmedSerials.length}/${totalCount}, tx ${txid.slice(0, 12)}…).`,
+        ];
+
+        if (waveStopRequested && i < pendingSerials.length - 1) {
+          stoppedEarly = true;
+          break;
+        }
+      }
+
+      if (destroyed) return;
+      waveCurrentSerial = null;
+      waveModalStatus = null;
+      const doneCount = waveConfirmedSerials.length;
+      if (stoppedEarly) {
+        const remaining = totalCount - doneCount;
+        waveActiveStage = "stopped";
+        waveDoneTitle = `Wave stopped (${doneCount}/${totalCount} listed)`;
+        waveDoneLines = [
+          ...confirmedLines,
+          `Stopped cleanly after current tx (${remaining} remaining).`,
+        ];
+        waveModalDone = true;
+        statusBanner = {
+          tone: "warn",
+          text: `Wave stopped cleanly after ${doneCount} of ${totalCount} edition(s).`,
+        };
+      } else {
+        waveActiveStage = "done";
+        waveDoneTitle =
+          doneCount === 1 ? "Listed 1 edition!" : `Listed ${doneCount} editions!`;
+        waveDoneLines = confirmedLines;
+        waveModalDone = true;
+        statusBanner = {
+          tone: "ok",
+          text: `Listed ${doneCount} edition${doneCount === 1 ? "" : "s"} in batch wave.`,
+        };
+      }
+    } catch (err: unknown) {
+      if (destroyed) return;
+      const msg = err instanceof Error ? err.message : "Batch wave listing failed.";
+      const doneCount = waveConfirmedSerials.length;
+      waveActiveStage = "error";
+      waveModalStatus = null;
+      waveError =
+        doneCount > 0 ? `Listed ${doneCount} of ${totalCount} edition(s), then stopped: ${msg}` : msg;
+      waveProgress = [...waveProgress, `Stopped: ${msg}`];
+      statusBanner = { tone: "err", text: msg };
+    } finally {
+      isWaveRunning = false;
+      waveCurrentSerial = null;
+      waveStopRequested = false;
+      if (attemptedAny && !destroyed) {
+        await loadDetail();
+      }
+    }
+  }
+
   async function handleCreatorListEdition(edition: DropEditionRecord): Promise<void> {
-    if (!creatorToken || !wallet || !drop) {
+    if (isWaveRunning) return;
+    statusBanner = null;
+    try {
+      assertCreatorWalletUnlocked();
+    } catch (err: unknown) {
       statusBanner = {
-        tone: "warn",
-        text: "Unlock the creator wallet in the wallet panel and ensure creator token is set.",
+        tone: "err",
+        text: err instanceof Error ? err.message : "Unlock the creator wallet first.",
       };
       return;
     }
+    if (!creatorToken || !drop) return;
+
     creatorActionBusy = edition.serial;
-    statusBanner = null;
     try {
-      const askMicronoid = editPriceNoid.trim()
-        ? parseNoidToMicronoid(editPriceNoid)
-        : drop.mintPriceMicronoid;
+      // Always default single-edition listing price to saved drop price, not unsaved Settings drafts.
+      const askMicronoid = drop.mintPriceMicronoid;
       const offset = Math.max(10, Math.floor(Number(listExpiryOffset) || 20_000));
-      const baseHeight = detail?.currentHeight ?? 0;
-      const expiryHeight = baseHeight > 0 ? baseHeight + offset : offset;
+      const freshHeight = await fetchFreshChainHeight();
+      const expiryHeight = freshHeight + offset;
 
       const { txid, receiptHex } = await submitNativeIntentWithRetry({
         request: {
@@ -1091,18 +1675,25 @@
         },
       });
 
-      await confirmDropListingChange(
-        collectionId,
-        {
-          action: "list",
-          serial: edition.serial,
-          txid,
-          receiptHex,
-          askMicronoid,
-          expiryHeight,
-        },
-        creatorToken,
-      );
+      try {
+        await confirmDropListingChange(
+          collectionId,
+          {
+            action: "list",
+            serial: edition.serial,
+            txid,
+            receiptHex,
+            askMicronoid,
+            expiryHeight,
+          },
+          creatorToken,
+        );
+      } catch (confirmErr: unknown) {
+        const confirmMsg = confirmErr instanceof Error ? confirmErr.message : String(confirmErr);
+        throw new Error(
+          `Edition #${edition.serial} confirmed on-chain (tx ${txid}), but Launchpad confirm-listing is pending: ${confirmMsg}. Run "Sync Chain" to reconcile.`,
+        );
+      }
       await loadDetail();
       statusBanner = { tone: "ok", text: `Listed Edition #${edition.serial}.` };
     } catch (err: unknown) {
@@ -1116,15 +1707,20 @@
   }
 
   async function handleCreatorCancelListing(edition: DropEditionRecord): Promise<void> {
-    if (!creatorToken || !wallet) {
+    if (isWaveRunning) return;
+    statusBanner = null;
+    try {
+      assertCreatorWalletUnlocked();
+    } catch (err: unknown) {
       statusBanner = {
-        tone: "warn",
-        text: "Unlock the creator wallet in the wallet panel and ensure creator token is set.",
+        tone: "err",
+        text: err instanceof Error ? err.message : "Unlock the creator wallet first.",
       };
       return;
     }
+    if (!creatorToken) return;
+
     creatorActionBusy = edition.serial;
-    statusBanner = null;
     try {
       const { txid, receiptHex } = await submitNativeIntentWithRetry({
         request: {
@@ -1139,16 +1735,23 @@
         },
       });
 
-      await confirmDropListingChange(
-        collectionId,
-        {
-          action: "cancel",
-          serial: edition.serial,
-          txid,
-          receiptHex,
-        },
-        creatorToken,
-      );
+      try {
+        await confirmDropListingChange(
+          collectionId,
+          {
+            action: "cancel",
+            serial: edition.serial,
+            txid,
+            receiptHex,
+          },
+          creatorToken,
+        );
+      } catch (confirmErr: unknown) {
+        const confirmMsg = confirmErr instanceof Error ? confirmErr.message : String(confirmErr);
+        throw new Error(
+          `Edition #${edition.serial} cancel confirmed on-chain (tx ${txid}), but Launchpad confirm-listing is pending: ${confirmMsg}. Run "Sync Chain" to reconcile.`,
+        );
+      }
       await loadDetail();
       statusBanner = { tone: "ok", text: `Cancelled listing for Edition #${edition.serial}.` };
     } catch (err: unknown) {
@@ -1207,6 +1810,10 @@
     if (creatorToken) {
       managerOpen = true;
     }
+    if (wavePriceInitializedFor && wavePriceInitializedFor !== id) {
+      wavePriceInitializedFor = null;
+      waveActionError = null;
+    }
   });
 
   $effect(() => {
@@ -1218,11 +1825,20 @@
       buySnapshotRows = null;
       buySnapshotCount = null;
     }
+    if (!wallet && waveModalOpen && !isWaveRunning && !waveModalDone) {
+      handleCloseWaveModal();
+    }
   });
 
   $effect(() => {
     const observed = livePhase;
-    if (lastObservedPhase !== null && observed !== lastObservedPhase && !isBuying && active) {
+    if (
+      lastObservedPhase !== null &&
+      observed !== lastObservedPhase &&
+      !isBuying &&
+      !isWaveRunning &&
+      active
+    ) {
       lastObservedPhase = observed;
       void loadDetail();
     }
@@ -1234,7 +1850,12 @@
       tickNowMs = Date.now();
     }, 1000);
     pollTimer = setInterval(() => {
-      if (active && typeof document !== "undefined" && document.visibilityState === "visible") {
+      if (
+        active &&
+        !isWaveRunning &&
+        typeof document !== "undefined" &&
+        document.visibilityState === "visible"
+      ) {
         void loadDetail();
       }
     }, 20_000);
@@ -1243,6 +1864,7 @@
 
   onDestroy(() => {
     destroyed = true;
+    waveStopRequested = true;
     stopTimers();
     if (activeReservation && !isBuying && wallet) {
       void releaseDropReservation(
@@ -1857,6 +2479,7 @@
               type="number"
               class="field-input mono tiny-input"
               min="10"
+              data-testid="drop-list-expiry-offset"
               bind:value={listExpiryOffset}
             />
           </label>
@@ -1867,6 +2490,168 @@
           Once a <span class="mono">list_nft</span> listing is live on-chain, the L1 orderbook
           itself is permissionless.
         </p>
+
+        <div class="divider"></div>
+
+        <fieldset class="wave-panel" data-testid="drop-wave-section">
+          <legend class="wave-legend">Batch Wave Listing</legend>
+          <div class="wave-head">
+            <p class="panel-sub">
+              List multiple editions sequentially (1 <span class="mono">list_nft</span> tx per serial).
+            </p>
+            <span class="badge badge-completed mono">
+              {waveSelection.eligibleCount} eligible
+            </span>
+          </div>
+
+          <div class="wave-controls">
+            <label class="field">
+              <span>Selection Mode</span>
+              <select class="field-input" bind:value={waveMode} data-testid="drop-wave-mode">
+                <option value="count">Next N eligible</option>
+                <option value="range">Serial range</option>
+              </select>
+            </label>
+
+            {#if waveMode === "count"}
+              <label class="field">
+                <span>Wave Count (blank = all)</span>
+                <input
+                  type="text"
+                  inputmode="numeric"
+                  class="field-input mono"
+                  placeholder="All"
+                  bind:value={waveCount}
+                  data-testid="drop-wave-count"
+                />
+              </label>
+            {:else}
+              <label class="field">
+                <span>Start Serial</span>
+                <input
+                  type="number"
+                  min="1"
+                  class="field-input mono"
+                  placeholder="1"
+                  bind:value={waveStartSerial}
+                  data-testid="drop-wave-start-serial"
+                />
+              </label>
+              <label class="field">
+                <span>End Serial</span>
+                <input
+                  type="number"
+                  min="1"
+                  class="field-input mono"
+                  placeholder={String(drop.totalSupply)}
+                  bind:value={waveEndSerial}
+                  data-testid="drop-wave-end-serial"
+                />
+              </label>
+            {/if}
+
+            <label class="field">
+              <span>Ask Price (NOID)</span>
+              <input
+                type="text"
+                class="field-input mono"
+                bind:value={wavePriceNoid}
+                data-testid="drop-wave-price"
+              />
+            </label>
+          </div>
+
+          <div class="wave-preset-row">
+            <div class="btn-row" role="group" aria-label="Wave count presets">
+              <button
+                type="button"
+                class={["dd-btn dd-btn-xs", waveMode === "count" && waveCount === "10" ? "dd-btn-primary" : "dd-btn-secondary"]}
+                data-testid="drop-wave-preset-10"
+                onclick={() => setWavePreset("10")}
+              >
+                10
+              </button>
+              <button
+                type="button"
+                class={["dd-btn dd-btn-xs", waveMode === "count" && waveCount === "25" ? "dd-btn-primary" : "dd-btn-secondary"]}
+                data-testid="drop-wave-preset-25"
+                onclick={() => setWavePreset("25")}
+              >
+                25
+              </button>
+              <button
+                type="button"
+                class={["dd-btn dd-btn-xs", waveMode === "count" && waveCount === "50" ? "dd-btn-primary" : "dd-btn-secondary"]}
+                data-testid="drop-wave-preset-50"
+                onclick={() => setWavePreset("50")}
+              >
+                50
+              </button>
+              <button
+                type="button"
+                class={["dd-btn dd-btn-xs", waveMode === "count" && waveCount === "all" ? "dd-btn-primary" : "dd-btn-secondary"]}
+                data-testid="drop-wave-preset-all"
+                onclick={() => setWavePreset("all")}
+              >
+                All
+              </button>
+            </div>
+
+            <label class="checkbox-field">
+              <input
+                type="checkbox"
+                bind:checked={waveIncludeCancelled}
+                data-testid="drop-wave-include-cancelled"
+              />
+              <span>Include cancelled</span>
+            </label>
+          </div>
+
+          {#if waveHasUnsavedSettingsPriceDiff}
+            <p class="wave-hint">
+              Using explicit wave ask price (defaults to saved drop price
+              <span class="mono">{formatNoidCompact(drop.mintPriceMicronoid)} NOID</span>,
+              not unsaved Settings edits).
+            </p>
+          {/if}
+
+          <div class="wave-preview" data-testid="drop-wave-preview">
+            <div class="wave-preview-stats mono">
+              <span>
+                <strong>{waveSelection.serials.length}</strong> edition{waveSelection.serials.length === 1 ? "" : "s"}
+              </span>
+              <span data-testid="drop-wave-range-preview">{waveSelection.rangeLabel}</span>
+              <span data-testid="drop-wave-eta">ETA {waveSelection.estimatedDuration}</span>
+              <span>Expiry +{Math.max(10, Math.floor(Number(listExpiryOffset) || 20_000))} blocks</span>
+            </div>
+            <button
+              type="button"
+              class="dd-btn dd-btn-primary dd-btn-sm"
+              data-testid="drop-wave-open-btn"
+              disabled={!wallet || isWaveRunning || creatorActionBusy !== null || waveSelection.serials.length === 0 || !wavePriceState.ok}
+              onclick={handleOpenWaveModal}
+            >
+              {isWaveRunning
+                ? "Wave Running…"
+                : `Review Wave Listing (${waveSelection.serials.length})`}
+            </button>
+          </div>
+
+          {#if !wavePriceState.ok}
+            <p class="inline-err" role="alert" data-testid="drop-wave-error">
+              {wavePriceState.error}
+            </p>
+          {:else if waveActionError}
+            <p class="inline-err" role="alert" data-testid="drop-wave-error">
+              {waveActionError}
+            </p>
+          {:else if waveWalletMismatch && wallet}
+            <p class="wave-warn">
+              Unlocked wallet (<span class="mono">{formatShortAddress(wallet.address)}</span>)
+              does not match creator (<span class="mono">{formatShortAddress(drop.creatorAddress)}</span>).
+            </p>
+          {/if}
+        </fieldset>
 
         <div class="divider"></div>
 
@@ -2045,7 +2830,7 @@
                       type="button"
                       class="dd-btn dd-btn-xs dd-btn-secondary"
                       data-testid={`drop-creator-list-${ed.serial}`}
-                      disabled={!wallet || creatorActionBusy === ed.serial}
+                      disabled={!wallet || isWaveRunning || creatorActionBusy === ed.serial}
                       onclick={() => void handleCreatorListEdition(ed)}
                     >
                       {creatorActionBusy === ed.serial ? "Listing…" : "List"}
@@ -2057,7 +2842,7 @@
                       type="button"
                       class="dd-btn dd-btn-xs dd-btn-danger"
                       data-testid={`drop-creator-cancel-${ed.serial}`}
-                      disabled={!wallet || creatorActionBusy === ed.serial}
+                      disabled={!wallet || isWaveRunning || creatorActionBusy === ed.serial}
                       onclick={() => void handleCreatorCancelListing(ed)}
                     >
                       {creatorActionBusy === ed.serial ? "Cancelling…" : "Cancel"}
@@ -2094,6 +2879,41 @@
     cancelTestId="drop-buy-approve-cancel-btn"
     onConfirm={() => void handleBuyCheckout()}
     onCancel={handleCloseBuyModal}
+  />
+
+  <TxApprovalModal
+    open={waveModalOpen}
+    badge="Batch Wave Listing"
+    title="Review Wave Listing"
+    rows={waveModalRows}
+    steps={waveModalSteps}
+    note={waveModalNote}
+    confirmLabel={waveModalConfirmLabel}
+    cancelLabel="Cancel"
+    busy={isWaveRunning}
+    statusText={waveModalStatus}
+    progressLines={waveProgress}
+    error={waveError}
+    errorActionLabel={waveFailedPostConfirm ? "Close & Sync Chain" : undefined}
+    done={waveModalDone}
+    doneTitle={waveDoneTitle}
+    doneLines={waveDoneLines}
+    testId="drop-wave-approval-modal"
+    confirmTestId="drop-wave-confirm-btn"
+    cancelTestId="drop-wave-cancel-btn"
+    stopLabel={waveStopRequested ? "Stopping after current tx…" : "Stop after current tx"}
+    stopDisabled={waveStopRequested}
+    stopTestId="drop-wave-stop-btn"
+    onStop={handleStopWave}
+    onConfirm={() => {
+      if (waveFailedPostConfirm) {
+        handleCloseWaveModal();
+        void handleSyncChain();
+      } else {
+        void handleExecuteWave();
+      }
+    }}
+    onCancel={handleCloseWaveModal}
   />
 </div>
 
@@ -2783,6 +3603,82 @@
 
   .allowlist-textarea {
     resize: vertical;
+  }
+
+  .wave-panel {
+    margin: 0;
+    padding: 0.85rem;
+    border-radius: 12px;
+    border: 2px solid #18181b;
+    background: #fff8e7;
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+    min-width: 0;
+  }
+
+  .wave-legend {
+    padding: 0 0.45rem;
+    font-size: 0.82rem;
+    font-weight: 800;
+    color: #18181b;
+  }
+
+  .wave-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+
+  .wave-controls {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 155px), 1fr));
+    gap: 0.6rem;
+  }
+
+  .wave-preset-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+  }
+
+  .wave-preview {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.65rem;
+    flex-wrap: wrap;
+    padding: 0.55rem 0.72rem;
+    border-radius: 10px;
+    border: 1.5px solid #18181b;
+    background: #ffffff;
+  }
+
+  .wave-preview-stats {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem 0.85rem;
+    flex-wrap: wrap;
+    font-size: 0.76rem;
+    color: #18181b;
+  }
+
+  .wave-hint {
+    margin: 0;
+    font-size: 0.74rem;
+    color: #52525b;
+    line-height: 1.4;
+  }
+
+  .wave-warn {
+    margin: 0;
+    font-size: 0.76rem;
+    font-weight: 600;
+    color: #713f12;
   }
 
   /* Trait filters */

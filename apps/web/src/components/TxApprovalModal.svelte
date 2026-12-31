@@ -35,6 +35,10 @@
     testId?: string;
     confirmTestId?: string;
     cancelTestId?: string;
+    stopLabel?: string;
+    stopDisabled?: boolean;
+    stopTestId?: string;
+    onStop?: () => void;
     onConfirm: () => void | Promise<void>;
     onCancel: () => void;
   }
@@ -59,6 +63,10 @@
     testId = "tx-approval-modal",
     confirmTestId = "tx-approval-confirm-btn",
     cancelTestId = "tx-approval-cancel-btn",
+    stopLabel = undefined,
+    stopDisabled = false,
+    stopTestId = "tx-approval-stop-btn",
+    onStop = undefined,
     onConfirm,
     onCancel,
   }: Props = $props();
@@ -327,16 +335,28 @@
         </button>
       {:else}
         <div class="action-pair">
-          <button
-            bind:this={cancelBtnEl}
-            type="button"
-            class="btn"
-            data-testid={cancelTestId}
-            disabled={busy}
-            onclick={handleCloseClick}
-          >
-            {cancelLabel}
-          </button>
+          {#if busy && onStop && stopLabel}
+            <button
+              type="button"
+              class="btn btn-stop"
+              data-testid={stopTestId}
+              disabled={stopDisabled}
+              onclick={onStop}
+            >
+              {stopLabel}
+            </button>
+          {:else}
+            <button
+              bind:this={cancelBtnEl}
+              type="button"
+              class="btn"
+              data-testid={cancelTestId}
+              disabled={busy}
+              onclick={handleCloseClick}
+            >
+              {cancelLabel}
+            </button>
+          {/if}
           <button
             type="button"
             class="btn btn-primary"
@@ -770,6 +790,11 @@
 
   .full-width {
     width: 100%;
+  }
+
+  .btn-stop {
+    background: var(--err-dim);
+    color: #991b1b;
   }
 
   @media (max-width: 480px) {
