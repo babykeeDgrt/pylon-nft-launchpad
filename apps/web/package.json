@@ -13,7 +13,7 @@
   "dependencies": {
     "@pylon-launchpad/shared": "workspace:*",
     "fflate": "^0.8.4",
-    "parano1d-prover-wasm": "file:../../../parano1d-prover-wasm"
+    "parano1d-prover-wasm": "^0.1.0"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^5.0.0",

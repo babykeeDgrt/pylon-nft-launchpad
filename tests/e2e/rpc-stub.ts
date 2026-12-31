@@ -5,8 +5,10 @@ import http, { type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 
-const FIXTURE_PATH =
-  "/home/michael/dev_/parano1d-prover-wasm/test/fixtures/fixture-create-collection.json";
+const FIXTURE_PATH = path.resolve(
+  process.cwd(),
+  "tests/e2e/fixtures/fixture-create-collection.json",
+);
 const CHAIN_HELPER_BIN = path.resolve(
   process.cwd(),
   "tests/e2e/chain-helper/target/release/e2e-chain-helper",
