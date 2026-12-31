@@ -37,7 +37,7 @@
 
   // --- Locked / Onboarding state ---
   let authPanel = $state<"import" | "generate">("import");
-  let importMode = $state<WalletMode>("spend");
+  let importMode = $state<WalletMode>("master");
   let importIndex = $state(0);
   let importSecret = $state("");
   let showImportSecret = $state(false);
@@ -959,8 +959,8 @@
                   data-testid="wallet-import-mode"
                   disabled={authBusy}
                 >
-                  <option value="spend">Direct Spend Key</option>
                   <option value="master">Master Key (HD addresses)</option>
+                  <option value="spend">Direct Spend Key</option>
                 </select>
               </div>
 

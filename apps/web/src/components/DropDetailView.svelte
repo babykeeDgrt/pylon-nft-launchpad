@@ -116,7 +116,7 @@
   let eligibility = $state<DropBuyerEligibility | null>(null);
 
   // Shared non-custodial in-memory wallet (buyer OR creator signing)
-  let walletMode = $state<WalletMode>("spend");
+  let walletMode = $state<WalletMode>("master");
   let addressIndexInput = $state(0);
   let rawSecretHex = $state("");
   let wallet = $derived(
@@ -2098,8 +2098,8 @@
                 data-testid="drop-wallet-mode"
                 disabled={walletBusy || isBuying}
               >
-                <option value="spend">Direct Spend Secret</option>
                 <option value="master">Master Secret (HD)</option>
+                <option value="spend">Direct Spend Secret</option>
               </select>
             </label>
 
